@@ -1,0 +1,434 @@
+package webui
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"clipbridge/internal/auth"
+	"clipbridge/internal/config"
+	"clipbridge/internal/discovery"
+	"clipbridge/internal/history"
+	"clipbridge/internal/server"
+	"github.com/skip2/go-qrcode"
+)
+
+type Panel struct {
+	cfg        *config.Store
+	authMgr    *auth.Manager
+	hist       *history.Ring
+	srv        *server.Server
+	onCopyItem func(history.Item)
+	token      string
+	addr       string
+	httpSrv    *http.Server
+}
+
+func New(cfg *config.Store, authMgr *auth.Manager, hist *history.Ring, srv *server.Server, onCopyItem func(history.Item)) *Panel {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	return &Panel{
+		cfg:        cfg,
+		authMgr:    authMgr,
+		hist:       hist,
+		srv:        srv,
+		onCopyItem: onCopyItem,
+		token:      hex.EncodeToString(b),
+	}
+}
+
+func (p *Panel) Start(ctx context.Context) (string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	p.addr = ln.Addr().String()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", p.withSecurity(p.handleIndex))
+	mux.HandleFunc("/api/status", p.withSecurity(p.handleStatus))
+	mux.HandleFunc("/api/pair/start", p.withSecurity(p.handlePairStart))
+	mux.HandleFunc("/api/pair/stop", p.withSecurity(p.handlePairStop))
+	mux.HandleFunc("/api/pair/qr", p.withSecurity(p.handlePairQR))
+	mux.HandleFunc("/api/pause", p.withSecurity(p.handlePause))
+	mux.HandleFunc("/api/history", p.withSecurity(p.handleHistory))
+	mux.HandleFunc("/api/history/image", p.withSecurity(p.handleHistoryImage))
+	mux.HandleFunc("/api/history/copy", p.withSecurity(p.handleHistoryCopy))
+	mux.HandleFunc("/api/history/clear", p.withSecurity(p.handleHistoryClear))
+	mux.HandleFunc("/api/files", p.withSecurity(p.handleFiles))
+	mux.HandleFunc("/api/files/open", p.withSecurity(p.handleFileOpen))
+
+	p.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = p.httpSrv.Shutdown(shCtx)
+	}()
+	go func() { _ = p.httpSrv.Serve(ln) }()
+	return fmt.Sprintf("http://%s/?t=%s", p.addr, p.token), nil
+}
+
+func (p *Panel) OpenBrowser() {
+	if p.addr == "" {
+		return
+	}
+	u := fmt.Sprintf("http://%s/?t=%s", p.addr, p.token)
+	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
+}
+
+func (p *Panel) withSecurity(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, port, _ := net.SplitHostPort(p.addr)
+		validHost := r.Host == "127.0.0.1:"+port || r.Host == "localhost:"+port
+		if !validHost {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if orig := r.Header.Get("Origin"); orig != "" {
+			if orig != "http://127.0.0.1:"+port && orig != "http://localhost:"+port {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+		}
+		if r.URL.Path == "/" {
+			if qt := r.URL.Query().Get("t"); qt != "" && subtle.ConstantTimeCompare([]byte(qt), []byte(p.token)) == 1 {
+				http.SetCookie(w, &http.Cookie{
+					Name:     "cb_token",
+					Value:    p.token,
+					Path:     "/",
+					HttpOnly: true,
+					SameSite: http.SameSiteStrictMode,
+				})
+				http.Redirect(w, r, "/", http.StatusFound)
+				return
+			}
+		}
+		authorized := false
+		if c, err := r.Cookie("cb_token"); err == nil && subtle.ConstantTimeCompare([]byte(c.Value), []byte(p.token)) == 1 {
+			authorized = true
+		}
+		if ht := r.Header.Get("X-Local-Token"); ht != "" && subtle.ConstantTimeCompare([]byte(ht), []byte(p.token)) == 1 {
+			authorized = true
+		}
+		if !authorized {
+			http.Error(w, "unauthorized", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Cache-Control", "no-store")
+		next(w, r)
+	}
+}
+
+func (p *Panel) handleStatus(w http.ResponseWriter, r *http.Request) {
+	c := p.cfg.Get()
+	pInfo, pActive := p.authMgr.CurrentPairing()
+	exp := 0
+	code := ""
+	fpShort := ""
+	if pActive {
+		exp = int(time.Until(pInfo.ExpiresAt).Seconds())
+		if exp < 0 {
+			exp = 0
+		}
+		code = pInfo.Code
+		if len(pInfo.CertFP) >= 8 {
+			fpShort = strings.ToUpper(pInfo.CertFP[:8])
+		}
+	}
+	paired := make([]string, 0, len(c.PairedDevices))
+	for _, d := range c.PairedDevices {
+		paired = append(paired, d.Name)
+	}
+	writeJSON(w, map[string]any{
+		"connected_peers": p.srv.ConnectedPeers(),
+		"paused":          p.cfg.IsPaused(),
+		"lan_ip":          discovery.GetPreferredLANIP(),
+		"ws_port":         c.WSPort,
+		"pc_name":         c.PCName,
+		"pairing_active":  pActive,
+		"pair_code":       code,
+		"cert_fp_short":   fpShort,
+		"pair_expires_in": exp,
+		"paired_devices":  paired,
+		"receive_dir":     c.ReceiveDir,
+		"history_count":   p.hist.Count(),
+	})
+}
+
+func (p *Panel) handlePairStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	info := p.authMgr.StartPairing()
+	writeJSON(w, map[string]any{"code": info.Code, "expires_in": int(time.Until(info.ExpiresAt).Seconds())})
+}
+
+func (p *Panel) handlePairStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	p.authMgr.StopPairing()
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (p *Panel) handlePairQR(w http.ResponseWriter, r *http.Request) {
+	info, ok := p.authMgr.CurrentPairing()
+	if !ok {
+		http.Error(w, "pairing inactive", http.StatusNotFound)
+		return
+	}
+	c := p.cfg.Get()
+	payload, _ := json.Marshal(map[string]any{
+		"ip":    discovery.GetPreferredLANIP(),
+		"port":  c.WSPort,
+		"token": info.Token,
+		"code":  info.Code,
+		"fp":    info.CertFP,
+		"name":  c.PCName,
+	})
+	pngBytes, err := qrcode.Encode(string(payload), qrcode.Medium, 256)
+	if err != nil {
+		http.Error(w, "qr error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	_, _ = w.Write(pngBytes)
+}
+
+func (p *Panel) handlePause(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	next := !p.cfg.IsPaused()
+	_ = p.cfg.SetPaused(next)
+	writeJSON(w, map[string]any{"paused": next})
+}
+
+func (p *Panel) handleHistory(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	itemType := strings.TrimSpace(r.URL.Query().Get("type"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 50
+	}
+	items, total := p.hist.Search(q, itemType, offset, limit)
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		runes := []rune(it.Text)
+		preview := it.Text
+		if len(runes) > 240 {
+			preview = string(runes[:240]) + "…"
+		}
+		out = append(out, map[string]any{
+			"id":        it.ID,
+			"type":      it.Type,
+			"origin":    it.Origin,
+			"text":      preview,
+			"has_image": it.Type == "image" && (len(it.ImagePNG) > 0 || it.ImagePath != ""),
+			"width":     it.Width,
+			"height":    it.Height,
+			"timestamp": it.Timestamp,
+		})
+	}
+	writeJSON(w, map[string]any{
+		"items":     out,
+		"total":     total,
+		"all_count": p.hist.Count(),
+	})
+}
+
+func (p *Panel) handleFiles(w http.ResponseWriter, r *http.Request) {
+	recs := p.hist.ListFileRecords(50)
+	if recs == nil {
+		recs = []history.FileRecord{}
+	}
+	writeJSON(w, map[string]any{
+		"receive_dir": p.cfg.Get().ReceiveDir,
+		"files":       recs,
+	})
+}
+
+func explorerExePath() string {
+	if sr := os.Getenv("SystemRoot"); sr != "" {
+		return filepath.Join(sr, "explorer.exe")
+	}
+	return `C:\Windows\explorer.exe`
+}
+
+func (p *Panel) handleFileOpen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	recvDir := p.cfg.Get().ReceiveDir
+	if recvDir == "" {
+		recvDir = config.DefaultDownloadsDir()
+	}
+	if r.URL.Query().Get("dir") == "1" {
+		_ = os.MkdirAll(recvDir, 0o755)
+		_ = exec.Command(explorerExePath(), filepath.Clean(recvDir)).Start()
+		writeJSON(w, map[string]any{"ok": true})
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	rec, ok := p.hist.GetFileRecord(id)
+	if !ok || rec.Path == "" {
+		http.NotFound(w, r)
+		return
+	}
+	realRecv, err := filepath.EvalSymlinks(recvDir)
+	if err != nil {
+		http.Error(w, "receive directory unavailable", http.StatusInternalServerError)
+		return
+	}
+	cleanTarget := filepath.Clean(rec.Path)
+	rel, err := filepath.Rel(realRecv, cleanTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		http.Error(w, "forbidden path", http.StatusForbidden)
+		return
+	}
+	_ = exec.Command(explorerExePath(), "/select,"+cleanTarget).Start()
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (p *Panel) handleHistoryImage(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	it, ok := p.hist.Get(id)
+	if !ok || len(it.ImagePNG) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	_, _ = w.Write(it.ImagePNG)
+}
+
+func (p *Panel) handleHistoryCopy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	it, ok := p.hist.Get(id)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if p.onCopyItem != nil {
+		p.onCopyItem(it)
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (p *Panel) handleHistoryClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	p.hist.Clear()
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (p *Panel) handleIndex(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(indexHTML))
+}
+
+const indexHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipBridge 控制台</title><style>
+:root{--bg:#f8fafc;--card:#fff;--text:#0f172a;--muted:#64748b;--border:#e2e8f0;--accent:#10b981;--warn:#f59e0b}
+@media(prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#111827;--text:#f1f5f9;--muted:#94a3b8;--border:#1e293b}}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:var(--text);padding:24px}
+.wrap{max-width:760px;margin:0 auto;display:grid;gap:16px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block;margin-right:8px;background:var(--muted)}
+.dot.on{background:var(--accent)}.dot.paused{background:var(--warn)}
+button{border:1px solid var(--border);background:var(--card);color:var(--text);padding:8px 14px;border-radius:9px;cursor:pointer;font-size:13px;font-weight:500}
+button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.code{font-size:28px;font-weight:700;letter-spacing:6px;font-family:monospace;margin:8px 0}
+.muted{color:var(--muted);font-size:13px}
+.hist{display:grid;gap:10px}.item{border:1px solid var(--border);border-radius:10px;padding:12px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.item pre{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;font-size:14px;max-height:110px;overflow:hidden}
+.item img{max-width:220px;max-height:120px;border-radius:8px;border:1px solid var(--border)}
+input.search{flex:1;min-width:200px;padding:8px 12px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:14px;outline:none}
+.tabs{display:flex;gap:6px}.tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+</style></head><body><div class="wrap">
+<div class="card"><div class="row"><div><span id="dot" class="dot"></span><strong id="st">加载中…</strong><div class="muted" id="net"></div></div>
+<div class="row"><button id="btnPause" onclick="togglePause()">暂停同步</button><button class="primary" onclick="startPair()">开启配对 (120秒)</button></div></div></div>
+<div id="pairCard" class="card" style="display:none"><div class="row"><div><strong>配对红米手机</strong><div class="code" id="pCode">------</div><div class="muted" id="pHint"></div><div style="margin-top:10px"><button onclick="stopPair()">关闭配对窗口</button></div></div><img id="qr" width="180" height="180" style="border-radius:10px;background:#fff;padding:6px"></div></div>
+<div class="card"><div class="row" style="margin-bottom:10px"><div><strong>最近接收的文件</strong><div class="muted" id="recvDir"></div></div><button onclick="openDir()">打开下载目录</button></div><div id="files" class="hist"></div></div>
+<div class="card"><div class="row" style="margin-bottom:12px"><strong id="histTitle">剪贴板历史（无限制）</strong><button onclick="clearHist()">清空历史</button></div>
+<div class="row" style="margin-bottom:12px"><input id="q" class="search" placeholder="搜索历史剪贴板内容或来源设备…" oninput="onSearchInput()"><div class="tabs"><button id="t_all" class="active" onclick="setType('all')">全部</button><button id="t_text" onclick="setType('text')">文字</button><button id="t_image" onclick="setType('image')">图片</button></div></div>
+<div id="hist" class="hist"></div><div id="moreWrap" style="margin-top:12px;text-align:center;display:none"><button onclick="loadMore()">加载更多</button></div></div>
+</div><script>
+let curType='all',curLimit=50,searchTimer=null;
+function onSearchInput(){clearTimeout(searchTimer);searchTimer=setTimeout(()=>{curLimit=50;loadHistory();},180);}
+function setType(t){curType=t;curLimit=50;['all','text','image'].forEach(k=>document.getElementById('t_'+k).classList.toggle('active',k===t));loadHistory();}
+function loadMore(){curLimit+=50;loadHistory();}
+function fmtSize(n){if(n>=1073741824)return(n/1073741824).toFixed(2)+' GB';if(n>=1048576)return(n/1048576).toFixed(2)+' MB';if(n>=1024)return(n/1024).toFixed(1)+' KB';return n+' B';}
+async function loadHistory(){
+  const q=document.getElementById('q').value.trim();
+  const data=await (await fetch('/api/history?q='+encodeURIComponent(q)+'&type='+encodeURIComponent(curType)+'&limit='+curLimit)).json();
+  const list=data.items||[];
+  document.getElementById('histTitle').textContent='剪贴板历史 · 共 '+data.all_count+' 条'+(q?'（匹配 '+data.total+' 条）':'（无限制）');
+  const h=document.getElementById('hist');
+  if(!list.length){h.innerHTML='<div class="muted">'+(q?'未找到匹配的历史记录。':'暂无同步记录，复制任意文字或截图即可自动同步。')+'</div>';document.getElementById('moreWrap').style.display='none';return;}
+  h.innerHTML=list.map(it=>'<div class="item"><div style="flex:1;min-width:0">'+(it.has_image?'<img src="/api/history/image?id='+encodeURIComponent(it.id)+'">':'<pre>'+esc(it.text)+'</pre>')+'<div class="muted" style="margin-top:6px">'+new Date(it.timestamp*1000).toLocaleString()+' · '+esc(it.origin)+'</div></div><button data-copy-id="'+esc(it.id)+'">重新复制</button></div>').join('');
+  document.getElementById('moreWrap').style.display=(data.total>list.length)?'block':'none';
+}
+async function loadFiles(){
+  const data=await (await fetch('/api/files')).json();
+  document.getElementById('recvDir').textContent='保存位置: '+(data.receive_dir||'下载目录');
+  const list=data.files||[];
+  const el=document.getElementById('files');
+  if(!list.length){el.innerHTML='<div class="muted">在手机任意 App 点「分享 → 发送到电脑 (ClipBridge)」即可秒传到这里。</div>';return;}
+  el.innerHTML=list.slice(0,10).map(f=>'<div class="item"><div style="flex:1;min-width:0"><strong>'+esc(f.name)+'</strong><div class="muted" style="margin-top:4px">'+fmtSize(f.size)+' · 来自 '+esc(f.from_device)+' · '+new Date(f.timestamp*1000).toLocaleString()+'</div></div><button data-open-file="'+esc(f.id)+'">定位文件</button></div>').join('');
+}
+async function refresh(){
+  const s=await (await fetch('/api/status')).json();
+  const dot=document.getElementById('dot'),st=document.getElementById('st'),net=document.getElementById('net');
+  if(s.paused){dot.className='dot paused';st.textContent='同步已暂停';}
+  else if(s.connected_peers&&s.connected_peers.length){dot.className='dot on';st.textContent='已连接: '+s.connected_peers.join(', ');}
+  else{dot.className='dot';st.textContent='等待红米连入 WiFi 自动连接…';}
+  net.textContent='本机局域网地址: '+s.lan_ip+':'+s.ws_port+' · 已配对设备: '+(s.paired_devices.length?s.paired_devices.join(', '):'无');
+  document.getElementById('btnPause').textContent=s.paused?'恢复同步':'暂停同步';
+  const pc=document.getElementById('pairCard');
+  if(s.pairing_active){pc.style.display='block';document.getElementById('pCode').textContent=s.pair_code;document.getElementById('pHint').textContent='在红米 ClipBridge 点「自动搜索电脑」· 核对安全指纹: '+s.cert_fp_short+' · 剩余 '+s.pair_expires_in+' 秒';document.getElementById('qr').src='/api/pair/qr?ts='+Math.floor(Date.now()/5000);}
+  else{pc.style.display='none';}
+  await Promise.all([loadHistory(),loadFiles()]);
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button[data-copy-id]');if(b){reCopy(b.getAttribute('data-copy-id'));return;}
+  const f=e.target.closest('button[data-open-file]');if(f){openFile(f.getAttribute('data-open-file'));}
+});
+function esc(s){return (s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+async function startPair(){await fetch('/api/pair/start',{method:'POST'});refresh();}
+async function stopPair(){await fetch('/api/pair/stop',{method:'POST'});refresh();}
+async function togglePause(){await fetch('/api/pause',{method:'POST'});refresh();}
+async function reCopy(id){await fetch('/api/history/copy?id='+encodeURIComponent(id),{method:'POST'});}
+async function openFile(id){await fetch('/api/files/open?id='+encodeURIComponent(id),{method:'POST'});}
+async function openDir(){await fetch('/api/files/open?dir=1',{method:'POST'});}
+async function clearHist(){await fetch('/api/history/clear',{method:'POST'});refresh();}
+refresh();setInterval(refresh,3000);
+</script></body></html>`

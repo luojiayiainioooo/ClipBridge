@@ -1,0 +1,33 @@
+# Build artifacts & binaries (distributed via GitHub Releases)
+dist/*.exe
+dist/*.apk
+pc-client/cmd/installer/payload/*.exe
+*.exe
+*.apk
+*.aab
+*.dex
+
+# Android / Gradle
+android-app/.gradle/
+android-app/.idea/
+android-app/local.properties
+android-app/build/
+android-app/app/build/
+android-app/.cxx/
+*.iml
+*.jks
+*.keystore
+
+# Local runtime config / secrets / certificates
+*.pem
+*.key
+config.json
+history.jsonl
+received_files.jsonl
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.vscode/

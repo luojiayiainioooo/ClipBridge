@@ -1,0 +1,476 @@
+package com.clipbridge.app.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
+import android.os.Build
+import android.os.IBinder
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.clipbridge.app.clip.ClipPayload
+import com.clipbridge.app.clip.ClipboardWriter
+import com.clipbridge.app.clip.ShizukuClipboardMonitor
+import com.clipbridge.app.data.AppPrefs
+import com.clipbridge.app.data.CryptoUtil
+import com.clipbridge.app.data.EchoGuard
+import com.clipbridge.app.data.HistoryItem
+import com.clipbridge.app.data.HistoryStore
+import com.clipbridge.app.net.FileUploader
+import com.clipbridge.app.net.LanDiscoverer
+import com.clipbridge.app.net.PendingUpload
+import com.clipbridge.app.net.SyncWebSocketClient
+import com.clipbridge.app.ui.MainActivity
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+
+data class ServiceStatus(
+    val state: SyncWebSocketClient.State = SyncWebSocketClient.State.DISCONNECTED,
+    val pcName: String = "",
+    val pcIp: String = "",
+    val shizukuActive: Boolean = false,
+    val paused: Boolean = false
+)
+
+class SyncForegroundService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.clipbridge.app.action.START"
+        const val ACTION_TOGGLE_PAUSE = "com.clipbridge.app.action.TOGGLE_PAUSE"
+        const val ACTION_MANUAL_SEND = "com.clipbridge.app.action.MANUAL_SEND"
+        const val ACTION_RECONNECT = "com.clipbridge.app.action.RECONNECT"
+        const val ACTION_UPLOAD_FILES = "com.clipbridge.app.action.UPLOAD_FILES"
+        const val ACTION_STOP = "com.clipbridge.app.action.STOP"
+
+        private const val CHANNEL_ID = "clipbridge_sync"
+        private const val TRANSFER_CHANNEL_ID = "clipbridge_file_transfer"
+        private const val NOTIFICATION_ID = 2001
+        private val transferNotifCounter = AtomicInteger(3000)
+
+        private val _status = MutableStateFlow(ServiceStatus())
+        val status: StateFlow<ServiceStatus> = _status.asStateFlow()
+
+        private val uploadQueue = Channel<List<PendingUpload>>(Channel.UNLIMITED)
+
+        fun enqueueUploads(batch: List<PendingUpload>) {
+            if (batch.isNotEmpty()) {
+                uploadQueue.trySend(batch)
+            }
+        }
+    }
+
+    private lateinit var prefs: AppPrefs
+    private lateinit var writer: ClipboardWriter
+    private lateinit var monitor: ShizukuClipboardMonitor
+    private lateinit var discoverer: LanDiscoverer
+    private val wsClient = SyncWebSocketClient()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var connectLoopJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile private var wifiAvailable = false
+    @Volatile private var currentIp = ""
+
+    override fun onCreate() {
+        super.onCreate()
+        HistoryStore.init(this)
+        prefs = AppPrefs(this)
+        writer = ClipboardWriter(this)
+        discoverer = LanDiscoverer(this)
+        monitor = ShizukuClipboardMonitor(this) { payload ->
+            handleLocalClip(payload)
+        }
+        createNotificationChannel()
+        startForegroundInternal()
+        monitor.start()
+        registerWifiWatchdog()
+
+        scope.launch {
+            wsClient.state.collect { st ->
+                publishStatus(st)
+            }
+        }
+        scope.launch {
+            for (batch in uploadQueue) {
+                processUploadBatch(batch)
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                wsClient.disconnect()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_PAUSE -> {
+                prefs.paused = !prefs.paused
+                publishStatus(wsClient.state.value)
+            }
+            ACTION_MANUAL_SEND -> {
+                scope.launch { monitor.manualReadAndEmit() }
+            }
+            ACTION_RECONNECT -> {
+                triggerConnectNow()
+            }
+            ACTION_UPLOAD_FILES -> {
+                // Upload queue is already populated via companion enqueueUploads(); foreground service keeps process alive.
+            }
+            else -> {
+                monitor.start()
+                if (prefs.isPaired && wsClient.state.value == SyncWebSocketClient.State.DISCONNECTED) {
+                    triggerConnectNow()
+                }
+            }
+        }
+        publishStatus(wsClient.state.value)
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        unregisterWifiWatchdog()
+        connectLoopJob?.cancel()
+        monitor.stop()
+        wsClient.disconnect()
+        scope.cancel()
+        _status.value = ServiceStatus()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun registerWifiWatchdog() {
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        val activeNet = cm.activeNetwork
+        val caps = activeNet?.let { cm.getNetworkCapabilities(it) }
+        wifiAvailable = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                wifiAvailable = true
+                triggerConnectNow()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val isWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                wifiAvailable = isWifi
+                if (isWifi && wsClient.state.value == SyncWebSocketClient.State.DISCONNECTED) {
+                    triggerConnectNow()
+                }
+            }
+
+            override fun onLost(network: Network) {
+                val cur = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+                wifiAvailable = cur?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                if (!wifiAvailable) {
+                    wsClient.disconnect()
+                    publishStatus(SyncWebSocketClient.State.DISCONNECTED)
+                }
+            }
+        }
+        networkCallback = cb
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        runCatching { cm.registerNetworkCallback(req, cb) }
+    }
+
+    private fun unregisterWifiWatchdog() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    private fun triggerConnectNow() {
+        if (!prefs.isPaired) return
+        connectLoopJob?.cancel()
+        connectLoopJob = scope.launch {
+            var backoffMs = 1000L
+            while (isActive && prefs.isPaired) {
+                if (!wifiAvailable) {
+                    delay(1500L)
+                    continue
+                }
+                if (wsClient.state.value == SyncWebSocketClient.State.CONNECTED) {
+                    delay(2000L)
+                    continue
+                }
+
+                // Layer 1: Fast-Path direct connect to lastPcIp
+                val lastIp = prefs.lastPcIp
+                val lastPort = prefs.lastPcPort
+                var connected = false
+                if (lastIp.isNotEmpty()) {
+                    connected = attemptConnect(lastIp, lastPort, 1800L)
+                }
+
+                // Layer 2 & 3: Parallel UDP broadcast + mDNS discovery
+                if (!connected && isActive) {
+                    val found = discoverer.discover(CryptoUtil.deviceIdHash16(prefs.deviceId), 2200L)
+                    if (found != null && found.certFp.equals(prefs.pcCertFp, ignoreCase = true)) {
+                        prefs.lastPcIp = found.ip
+                        prefs.lastPcPort = found.port
+                        if (found.pcName.isNotEmpty()) prefs.pcName = found.pcName
+                        connected = attemptConnect(found.ip, found.port, 3500L)
+                    }
+                }
+
+                if (connected) {
+                    backoffMs = 1000L
+                    // Wait while connected
+                    while (isActive && wsClient.state.value == SyncWebSocketClient.State.CONNECTED) {
+                        delay(1500L)
+                    }
+                } else {
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(15000L)
+                }
+            }
+        }
+    }
+
+    private suspend fun attemptConnect(ip: String, port: Int, waitMs: Long): Boolean {
+        val certFp = prefs.pcCertFp
+        val sharedKey = prefs.sharedKey
+        val deviceId = prefs.deviceId
+        if (certFp.isEmpty() || sharedKey.isEmpty()) return false
+
+        currentIp = "$ip:$port"
+        val result = CompletableDeferred<Boolean>()
+        wsClient.connect(
+            ip = ip,
+            port = port,
+            certFp = certFp,
+            deviceId = deviceId,
+            sharedKey = sharedKey,
+            onText = { id, hash, origin, text ->
+                if (!prefs.paused) {
+                    val computed = CryptoUtil.clipHash("text", text.toByteArray(Charsets.UTF_8))
+                    EchoGuard.markApplied(computed)
+                    writer.writeText(text)
+                    HistoryStore.add(
+                        HistoryItem(
+                            id = id.ifEmpty { UUID.randomUUID().toString() },
+                            type = "text",
+                            hash = computed,
+                            origin = origin.ifEmpty { prefs.pcName },
+                            text = text,
+                            imagePath = null,
+                            width = 0,
+                            height = 0,
+                            timestamp = System.currentTimeMillis() / 1000
+                        )
+                    )
+                }
+            },
+            onImage = { id, hash, origin, png, w, h ->
+                if (!prefs.paused) {
+                    val computed = CryptoUtil.clipHash("image", png)
+                    EchoGuard.markApplied(computed)
+                    val path = writer.writeImagePng(png)
+                    HistoryStore.add(
+                        HistoryItem(
+                            id = id.ifEmpty { UUID.randomUUID().toString() },
+                            type = "image",
+                            hash = computed,
+                            origin = origin.ifEmpty { prefs.pcName },
+                            text = null,
+                            imagePath = path,
+                            width = w,
+                            height = h,
+                            timestamp = System.currentTimeMillis() / 1000
+                        )
+                    )
+                }
+            },
+            onClosed = {
+                if (!result.isCompleted) result.complete(false)
+                publishStatus(SyncWebSocketClient.State.DISCONNECTED)
+            }
+        )
+
+        val deadline = System.currentTimeMillis() + waitMs
+        while (System.currentTimeMillis() < deadline && !result.isCompleted) {
+            if (wsClient.state.value == SyncWebSocketClient.State.CONNECTED) {
+                result.complete(true)
+                break
+            }
+            delay(100L)
+        }
+        return if (result.isCompleted) result.await() else (wsClient.state.value == SyncWebSocketClient.State.CONNECTED)
+    }
+
+    private fun handleLocalClip(payload: ClipPayload) {
+        if (prefs.paused || !prefs.isPaired) return
+        val deviceId = prefs.deviceId
+        if (payload.type == "text" && !payload.text.isNullOrEmpty()) {
+            val raw = payload.text.toByteArray(Charsets.UTF_8)
+            val hash = CryptoUtil.clipHash("text", raw)
+            if (EchoGuard.shouldSuppress(hash)) return
+            HistoryStore.add(
+                HistoryItem(
+                    id = UUID.randomUUID().toString(),
+                    type = "text",
+                    hash = hash,
+                    origin = prefs.deviceName,
+                    text = payload.text,
+                    imagePath = null,
+                    width = 0,
+                    height = 0,
+                    timestamp = System.currentTimeMillis() / 1000
+                )
+            )
+            wsClient.sendText(deviceId, hash, payload.text)
+        } else if (payload.type == "image" && payload.imagePng != null && payload.imagePng.isNotEmpty()) {
+            val hash = CryptoUtil.clipHash("image", payload.imagePng)
+            if (EchoGuard.shouldSuppress(hash)) return
+            wsClient.sendImage(deviceId, hash, payload.imagePng, payload.width, payload.height)
+        }
+    }
+
+    private fun publishStatus(st: SyncWebSocketClient.State) {
+        val statusObj = ServiceStatus(
+            state = st,
+            pcName = prefs.pcName,
+            pcIp = currentIp.ifEmpty { if (prefs.lastPcIp.isNotEmpty()) "${prefs.lastPcIp}:${prefs.lastPcPort}" else "" },
+            shizukuActive = monitor.isShizukuAvailable(),
+            paused = prefs.paused
+        )
+        _status.value = statusObj
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, buildNotification(statusObj))
+    }
+
+    private fun startForegroundInternal() {
+        val notif = buildNotification(_status.value)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notif)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(CHANNEL_ID, "ClipBridge 同步服务", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "保持与电脑的 WiFi 剪贴板自动连接"
+                setShowBadge(false)
+            }
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(st: ServiceStatus): Notification {
+        val text = when {
+            st.paused -> "同步已暂停"
+            st.state == SyncWebSocketClient.State.CONNECTED -> "已连接 · ${st.pcName} (${st.pcIp})"
+            st.state == SyncWebSocketClient.State.CONNECTING -> "正在自动连接电脑…"
+            else -> "等待连入 WiFi 自动连接…"
+        }
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle("ClipBridge")
+            .setContentText(text)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(0, if (st.paused) "恢复" else "暂停", actionPendingIntent(ACTION_TOGGLE_PAUSE))
+            .addAction(0, "发送剪贴板", actionPendingIntent(ACTION_MANUAL_SEND))
+            .addAction(0, "重连", actionPendingIntent(ACTION_RECONNECT))
+            .build()
+    }
+
+    private fun actionPendingIntent(action: String): PendingIntent {
+        val intent = Intent(this, SyncForegroundService::class.java).setAction(action)
+        return PendingIntent.getService(this, action.hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    private suspend fun processUploadBatch(batch: List<PendingUpload>) {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                TRANSFER_CHANNEL_ID,
+                "ClipBridge 文件传输",
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+            nm.createNotificationChannel(ch)
+        }
+        val notifId = transferNotifCounter.incrementAndGet()
+        val pcLabel = prefs.pcName.ifEmpty { "电脑" }
+
+        var okCount = 0
+        var lastSavedName = ""
+        var lastError = ""
+
+        for ((idx, item) in batch.withIndex()) {
+            val stepLabel = if (batch.size > 1) "(${idx + 1}/${batch.size}) " else ""
+            val res = FileUploader.uploadPending(this, prefs, item) { sent, total ->
+                val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else 0
+                val n = NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_upload)
+                    .setContentTitle("发送到 $pcLabel $stepLabel")
+                    .setContentText(if (total > 0) "已传输 $pct%" else "正在传输…")
+                    .setProgress(100, pct, total <= 0)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .build()
+                runCatching { nm.notify(notifId, n) }
+            }
+            res.onSuccess {
+                okCount++
+                lastSavedName = it.savedName
+            }.onFailure {
+                lastError = it.message ?: "传输失败"
+            }
+        }
+
+        val doneTitle: String
+        val doneText: String
+        if (okCount == batch.size) {
+            doneTitle = "已发送到 $pcLabel 下载目录"
+            doneText = if (okCount == 1) lastSavedName else "共 $okCount 个文件传输完成"
+        } else if (okCount > 0) {
+            doneTitle = "部分文件发送成功 ($okCount/${batch.size})"
+            doneText = lastError
+        } else {
+            doneTitle = "文件发送失败"
+            doneText = lastError
+        }
+
+        val finalNotif = NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
+            .setSmallIcon(if (okCount > 0) android.R.drawable.stat_sys_upload_done else android.R.drawable.stat_notify_error)
+            .setContentTitle(doneTitle)
+            .setContentText(doneText)
+            .setAutoCancel(true)
+            .build()
+        runCatching { nm.notify(notifId, finalNotif) }
+
+        withContext(Dispatchers.Main) {
+            Toast.makeText(applicationContext, "$doneTitle · $doneText", Toast.LENGTH_SHORT).show()
+        }
+    }
+}

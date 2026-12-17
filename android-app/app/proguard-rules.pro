@@ -1,0 +1,6 @@
+-keep class rikka.shizuku.** { *; }
+-keep interface rikka.shizuku.** { *; }
+-keep class android.content.IClipboard** { *; }
+-keep class android.content.IOnPrimaryClipChangedListener** { *; }
+-keep class com.clipbridge.app.clip.RootClipDaemon { *; }
+-dontwarn rikka.shizuku.**

@@ -1,0 +1,262 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"clipbridge/internal/auth"
+	"clipbridge/internal/clipboard"
+	"clipbridge/internal/config"
+	"clipbridge/internal/discovery"
+	"clipbridge/internal/history"
+	"clipbridge/internal/server"
+	"clipbridge/internal/tray"
+	"clipbridge/internal/webui"
+)
+
+func main() {
+	configDir := flag.String("config-dir", "", "config directory")
+	headless := flag.Bool("headless", false, "run without system tray")
+	flag.Parse()
+
+	dir := *configDir
+	if dir == "" {
+		dir = config.DefaultDir()
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Fatalf("mkdir config dir: %v", err)
+	}
+
+	store, err := config.NewStore(dir)
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+
+	cert, fp, err := auth.EnsureTLSCert(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
+	if err != nil {
+		log.Fatalf("tls cert: %v", err)
+	}
+
+	authMgr := auth.NewManager(fp)
+	hist, err := history.NewPersistentStore(dir)
+	if err != nil {
+		log.Printf("history store warning (falling back to memory): %v", err)
+		hist = history.NewRing(history.MaxItems)
+	}
+	echo := &history.EchoGuard{}
+
+	srv := server.NewServer(store, authMgr, hist, echo, cert, fp)
+	disc := discovery.NewService(store, authMgr, fp)
+
+	var clipMon *clipboard.Monitor
+	clipMon = clipboard.NewMonitor(func(ev clipboard.Event) {
+		if store.IsPaused() {
+			return
+		}
+		var raw []byte
+		if ev.Type == "text" {
+			raw = []byte(ev.Text)
+			if len(raw) == 0 || len(raw) > history.MaxTextBytes {
+				return
+			}
+		} else if ev.Type == "image" {
+			raw = ev.ImagePNG
+			if len(raw) == 0 || len(raw) > history.MaxImageBytes {
+				return
+			}
+		} else {
+			return
+		}
+		h := history.ComputeHash(ev.Type, raw)
+		if echo.ShouldSuppress(h) {
+			return
+		}
+		item := history.Item{
+			ID:        newID(),
+			Type:      ev.Type,
+			Hash:      h,
+			Origin:    store.Get().PCName,
+			Text:      ev.Text,
+			ImagePNG:  ev.ImagePNG,
+			Width:     ev.Width,
+			Height:    ev.Height,
+			Timestamp: time.Now().Unix(),
+		}
+		hist.Add(item)
+		srv.BroadcastLocalClip(item)
+	})
+
+	applyItemToClipboard := func(it history.Item) {
+		echo.MarkApplied(it.Hash)
+		if it.Type == "text" {
+			_ = clipMon.WriteText(it.Text)
+		} else if it.Type == "image" && len(it.ImagePNG) > 0 {
+			_ = clipMon.WriteImagePNG(it.ImagePNG)
+		}
+	}
+
+	srv.OnRemoteClip = func(it history.Item) {
+		applyItemToClipboard(it)
+	}
+
+	panel := webui.New(store, authMgr, hist, srv, func(it history.Item) {
+		applyItemToClipboard(it)
+		srv.BroadcastLocalClip(it)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var tr *tray.Tray
+	updateTrayStatus := func() {
+		if tr == nil {
+			return
+		}
+		if store.IsPaused() {
+			tr.UpdateStatus(tray.StatusPaused, "ClipBridge · 同步已暂停")
+			return
+		}
+		peers := srv.ConnectedPeers()
+		if len(peers) > 0 {
+			tr.UpdateStatus(tray.StatusConnected, fmt.Sprintf("ClipBridge · 已连接 %s", peers[0]))
+		} else {
+			tr.UpdateStatus(tray.StatusDisconnected, "ClipBridge · 等待红米连入 WiFi")
+		}
+	}
+
+	srv.OnStatusChange = func(_ int, _ string) {
+		updateTrayStatus()
+	}
+
+	srv.OnFileReceived = func(rec history.FileRecord) {
+		if tr != nil {
+			title := fmt.Sprintf("收到来自 %s 的文件", rec.FromDevice)
+			body := fmt.Sprintf("%s (%s) · 点击打开所在位置", rec.Name, formatByteSize(rec.Size))
+			pathCopy := rec.Path
+			tr.ShowBalloon(title, body, func() {
+				openExplorerSelect(pathCopy)
+			})
+		}
+	}
+
+	panelURL, err := panel.Start(ctx)
+	if err != nil {
+		log.Fatalf("start webui: %v", err)
+	}
+	if *headless {
+		log.Printf("ClipBridge headless started. Panel: %s", panelURL)
+	}
+
+	if err := disc.Start(ctx); err != nil {
+		log.Printf("discovery warning: %v", err)
+	}
+	go func() {
+		if err := srv.Start(ctx); err != nil {
+			log.Printf("wss server exited: %v", err)
+		}
+	}()
+	go func() {
+		if err := clipMon.Start(ctx); err != nil {
+			log.Printf("clipboard monitor exited: %v", err)
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		cancel()
+	}()
+
+	if *headless {
+		<-ctx.Done()
+		_ = srv.Stop()
+		disc.Stop()
+		return
+	}
+
+	exePath, _ := os.Executable()
+	tr = tray.New(tray.Callbacks{
+		OnOpenPanel: func() { panel.OpenBrowser() },
+		OnOpenDownloads: func() {
+			recvDir := store.Get().ReceiveDir
+			if recvDir == "" {
+				recvDir = config.DefaultDownloadsDir()
+			}
+			_ = os.MkdirAll(recvDir, 0o755)
+			_ = exec.Command("explorer.exe", recvDir).Start()
+		},
+		OnStartPairing: func() {
+			authMgr.StartPairing()
+			panel.OpenBrowser()
+		},
+		OnTogglePause: func() {
+			_ = store.SetPaused(!store.IsPaused())
+			updateTrayStatus()
+		},
+		OnToggleAutostart: func() {
+			_ = config.SetAutostart(!config.IsAutostartEnabled(), exePath)
+		},
+		OnQuit:      func() { cancel() },
+		IsPaused:    func() bool { return store.IsPaused() },
+		IsAutostart: func() bool { return config.IsAutostartEnabled() },
+		StatusText: func() string {
+			if store.IsPaused() {
+				return "状态: 已暂停同步"
+			}
+			peers := srv.ConnectedPeers()
+			if len(peers) > 0 {
+				return "状态: 已连接 " + peers[0]
+			}
+			return "状态: 等待红米连入 WiFi"
+		},
+	})
+	_ = tr.Run(ctx)
+	cancel()
+	_ = srv.Stop()
+	disc.Stop()
+}
+
+func newID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func explorerExePath() string {
+	if sr := os.Getenv("SystemRoot"); sr != "" {
+		return filepath.Join(sr, "explorer.exe")
+	}
+	return `C:\Windows\explorer.exe`
+}
+
+func openExplorerSelect(filePath string) {
+	if filePath == "" {
+		return
+	}
+	// Pass /select,<path> as separate arg to %SystemRoot%\explorer.exe (no shell interpolation).
+	_ = exec.Command(explorerExePath(), "/select,"+filepath.Clean(filePath)).Start()
+}
+
+func formatByteSize(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GB", float64(n)/float64(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.2f MB", float64(n)/float64(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/float64(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
