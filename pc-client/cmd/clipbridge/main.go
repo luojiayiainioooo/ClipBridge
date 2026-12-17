@@ -244,7 +244,7 @@ func main() {
 			if len(peers) > 0 {
 				return "状态: 已连接 " + peers[0]
 			}
-			return "状态: 等待红米连入 WiFi"
+			return "状态: 等待安卓设备连入 WiFi"
 		},
 	})
 	_ = tr.Run(ctx)

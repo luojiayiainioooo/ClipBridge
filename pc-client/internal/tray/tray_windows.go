@@ -190,7 +190,7 @@ func New(cb Callbacks) *Tray {
 	return &Tray{
 		cb:     cb,
 		status: StatusDisconnected,
-		tip:    "ClipBridge · 等待红米连入 WiFi",
+		tip:    "ClipBridge · 等待安卓设备连入 WiFi",
 		icons:  make(map[Status]windows.Handle),
 	}
 }

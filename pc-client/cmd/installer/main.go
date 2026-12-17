@@ -66,7 +66,7 @@ func main() {
 
 	confirm := msgBox(
 		"ClipBridge 安装向导",
-		fmt.Sprintf("即将安装 ClipBridge（红米 ↔ Windows 极简剪贴板同步）：\n\n• 安装目录：%s\n• 自动创建桌面快捷方式与开始菜单快捷方式\n• 自动配置局域网防火墙（仅限 LocalSubnet）\n• 自动开启开机自启动\n\n是否立即安装？", installDir),
+		fmt.Sprintf("即将安装 ClipBridge（全品牌 Android ↔ Windows 极简剪贴板同步与文件快传）：\n\n• 安装目录：%s\n• 自动创建桌面快捷方式与开始菜单快捷方式\n• 自动配置局域网防火墙（仅限 LocalSubnet）\n• 自动开启开机自启动\n\n是否立即安装？", installDir),
 		mbYesNo|mbIconInformation,
 	)
 	if confirm != idYes {
