@@ -28,3 +28,4 @@
 - **零 Emoji**：正文、状态、按钮中严禁出现 `✅ / ⚠️ / ❌` 等 Emoji，状态仅用 `8dp` 语义圆点 + 清晰简短文字表达。
 - **已配对自动收起设置**：主屏聚焦「状态 + 搜索 + 剪贴板历史」，配对与系统保活折叠在右上角「设置」入口内。
 - **即时按下反馈**：按钮与列表项响应 `ACTION_DOWN` / `:active`（`scale(0.97)`，`100ms ease-out`），杜绝拖沓装饰动画。
+- **状态栏与安全区（用户纠正）**：Android 15+ 默认 Edge-to-Edge，主容器必须通过 `ViewCompat.setOnApplyWindowInsetsListener` 动态加上 `systemBars() or displayCutout()` 的顶部/底部安全内边距，且顶部「设置」等可点击项触控热区不小于 `44dp`，防止顶到状态栏点不到。

@@ -31,6 +31,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.clipbridge.app.clip.ClipboardWriter
 import com.clipbridge.app.data.AppPrefs
@@ -147,10 +149,23 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(COLOR_BG)
             isVerticalScrollBarEnabled = false
+            clipToPadding = false
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(20), dp(16), dp(36))
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { _, insets ->
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            root.setPadding(
+                dp(16) + safe.left,
+                safe.top + dp(12),
+                dp(16) + safe.right,
+                safe.bottom + dp(32)
+            )
+            insets
         }
         scroll.addView(root)
 
@@ -171,9 +186,12 @@ class MainActivity : AppCompatActivity() {
         btnSettingsToggle = TextView(this).apply {
             text = if (settingsExpanded) "完成" else "设置"
             textSize = 15f
+            gravity = Gravity.CENTER
+            minWidth = dp(48)
+            minHeight = dp(44)
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COLOR_BLUE)
-            setPadding(dp(10), dp(6), dp(4), dp(6))
+            setPadding(dp(14), dp(10), dp(6), dp(10))
             applyPressFeedback(this)
             setOnClickListener {
                 settingsExpanded = !settingsExpanded
