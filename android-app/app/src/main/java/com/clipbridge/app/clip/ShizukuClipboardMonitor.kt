@@ -43,6 +43,7 @@ data class ClipPayload(
 
 class ShizukuClipboardMonitor(
     private val context: Context,
+    private val onPrivilegeChanged: () -> Unit = {},
     private val onClipChanged: (ClipPayload) -> Unit
 ) {
 
@@ -108,6 +109,7 @@ class ShizukuClipboardMonitor(
                     break
                 }
                 var proc: Process? = null
+                var becameReady = false
                 try {
                     val pb = ProcessBuilder(
                         "su", "1000", "-c",
@@ -127,7 +129,12 @@ class ShizukuClipboardMonitor(
                             val obj = JSONObject(trimmed)
                             when (obj.optString("type")) {
                                 "status" -> {
-                                    isRootActive = obj.optString("status") == "ready"
+                                    val ready = obj.optString("status") == "ready"
+                                    isRootActive = ready
+                                    if (ready) {
+                                        becameReady = true
+                                        onPrivilegeChanged()
+                                    }
                                     Log.i(TAG, "RootClipDaemon: ${obj.optString("status")} ${obj.optString("msg")}")
                                 }
                                 "text" -> {
@@ -158,11 +165,15 @@ class ShizukuClipboardMonitor(
                     isRootActive = false
                     break
                 } finally {
+                    val wasActive = isRootActive
                     isRootActive = false
                     runCatching { proc?.outputStream?.close() }
                     runCatching { proc?.destroy() }
                     if (rootProcess === proc) rootProcess = null
+                    if (wasActive) onPrivilegeChanged()
                 }
+                // If su exited without ever becoming ready (e.g. denied or no root), stop retrying to avoid repeated root prompts.
+                if (!becameReady) break
                 delay(3000L)
             }
         }

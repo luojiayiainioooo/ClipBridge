@@ -97,9 +97,11 @@ class SyncForegroundService : Service() {
         prefs = AppPrefs(this)
         writer = ClipboardWriter(this)
         discoverer = LanDiscoverer(this)
-        monitor = ShizukuClipboardMonitor(this) { payload ->
-            handleLocalClip(payload)
-        }
+        monitor = ShizukuClipboardMonitor(
+            context = this,
+            onPrivilegeChanged = { publishStatus(wsClient.state.value) },
+            onClipChanged = { payload -> handleLocalClip(payload) }
+        )
         createNotificationChannel()
         startForegroundInternal()
         registerWifiWatchdog()
