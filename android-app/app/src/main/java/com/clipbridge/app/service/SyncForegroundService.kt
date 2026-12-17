@@ -43,7 +43,8 @@ data class ServiceStatus(
     val pcName: String = "",
     val pcIp: String = "",
     val shizukuActive: Boolean = false,
-    val paused: Boolean = false
+    val paused: Boolean = false,
+    val sleeping: Boolean = false
 )
 
 class SyncForegroundService : Service() {
@@ -87,6 +88,7 @@ class SyncForegroundService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile private var wifiAvailable = false
+    @Volatile private var sleeping = false
     @Volatile private var currentIp = ""
 
     override fun onCreate() {
@@ -100,8 +102,12 @@ class SyncForegroundService : Service() {
         }
         createNotificationChannel()
         startForegroundInternal()
-        monitor.start()
         registerWifiWatchdog()
+        if (wifiAvailable) {
+            monitor.start()
+        } else {
+            enterOutdoorSleep()
+        }
 
         scope.launch {
             wsClient.state.collect { st ->
@@ -136,9 +142,10 @@ class SyncForegroundService : Service() {
                 // Upload queue is already populated via companion enqueueUploads(); foreground service keeps process alive.
             }
             else -> {
-                monitor.start()
-                if (prefs.isPaired && wsClient.state.value == SyncWebSocketClient.State.DISCONNECTED) {
-                    triggerConnectNow()
+                if (wifiAvailable) {
+                    wakeFromSleep()
+                } else {
+                    enterOutdoorSleep()
                 }
             }
         }
@@ -150,7 +157,7 @@ class SyncForegroundService : Service() {
         super.onDestroy()
         unregisterWifiWatchdog()
         connectLoopJob?.cancel()
-        monitor.stop()
+        monitor.destroy()
         wsClient.disconnect()
         scope.cancel()
         _status.value = ServiceStatus()
@@ -167,14 +174,18 @@ class SyncForegroundService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 wifiAvailable = true
-                triggerConnectNow()
+                wakeFromSleep()
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 val isWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                 wifiAvailable = isWifi
-                if (isWifi && wsClient.state.value == SyncWebSocketClient.State.DISCONNECTED) {
-                    triggerConnectNow()
+                if (isWifi) {
+                    if (sleeping || wsClient.state.value == SyncWebSocketClient.State.DISCONNECTED) {
+                        wakeFromSleep()
+                    }
+                } else if (!sleeping) {
+                    enterOutdoorSleep()
                 }
             }
 
@@ -182,8 +193,7 @@ class SyncForegroundService : Service() {
                 val cur = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
                 wifiAvailable = cur?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
                 if (!wifiAvailable) {
-                    wsClient.disconnect()
-                    publishStatus(SyncWebSocketClient.State.DISCONNECTED)
+                    enterOutdoorSleep()
                 }
             }
         }
@@ -201,8 +211,28 @@ class SyncForegroundService : Service() {
         runCatching { cm.unregisterNetworkCallback(cb) }
     }
 
+    private fun enterOutdoorSleep() {
+        sleeping = true
+        connectLoopJob?.cancel()
+        connectLoopJob = null
+        wsClient.disconnect()
+        // Stop Root/Shizuku daemon when away from WiFi to achieve near-zero battery & RAM overhead.
+        monitor.stop()
+        publishStatus(SyncWebSocketClient.State.DISCONNECTED)
+    }
+
+    private fun wakeFromSleep() {
+        sleeping = false
+        monitor.start()
+        if (prefs.isPaired && wsClient.state.value == SyncWebSocketClient.State.DISCONNECTED) {
+            triggerConnectNow()
+        } else {
+            publishStatus(wsClient.state.value)
+        }
+    }
+
     private fun triggerConnectNow() {
-        if (!prefs.isPaired) return
+        if (!prefs.isPaired || !wifiAvailable || sleeping) return
         connectLoopJob?.cancel()
         connectLoopJob = scope.launch {
             var backoffMs = 1000L
@@ -354,7 +384,8 @@ class SyncForegroundService : Service() {
             pcName = prefs.pcName,
             pcIp = currentIp.ifEmpty { if (prefs.lastPcIp.isNotEmpty()) "${prefs.lastPcIp}:${prefs.lastPcPort}" else "" },
             shizukuActive = monitor.isShizukuAvailable(),
-            paused = prefs.paused
+            paused = prefs.paused,
+            sleeping = sleeping
         )
         _status.value = statusObj
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -383,6 +414,7 @@ class SyncForegroundService : Service() {
 
     private fun buildNotification(st: ServiceStatus): Notification {
         val text = when {
+            st.sleeping -> "已休眠 · 离家省电中（连入 WiFi 自动唤醒）"
             st.paused -> "同步已暂停"
             st.state == SyncWebSocketClient.State.CONNECTED -> "已连接 · ${st.pcName} (${st.pcIp})"
             st.state == SyncWebSocketClient.State.CONNECTING -> "正在自动连接电脑…"

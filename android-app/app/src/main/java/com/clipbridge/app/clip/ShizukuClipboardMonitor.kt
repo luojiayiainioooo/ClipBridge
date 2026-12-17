@@ -186,6 +186,10 @@ class ShizukuClipboardMonitor(
             unregisterShizukuListener()
         } catch (_: Throwable) {
         }
+    }
+
+    fun destroy() {
+        stop()
         try {
             scope.cancel()
         } catch (_: Throwable) {

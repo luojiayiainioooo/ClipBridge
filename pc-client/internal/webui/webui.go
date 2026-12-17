@@ -425,25 +425,30 @@ func (p *Panel) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(indexHTML))
 }
 
-const indexHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipBridge 控制台</title><style>
-:root{--bg:#f8fafc;--card:#fff;--text:#0f172a;--muted:#64748b;--border:#e2e8f0;--accent:#10b981;--warn:#f59e0b}
-@media(prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#111827;--text:#f1f5f9;--muted:#94a3b8;--border:#1e293b}}
-*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:var(--text);padding:24px}
-.wrap{max-width:760px;margin:0 auto;display:grid;gap:16px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px}
-.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.dot{width:10px;height:10px;border-radius:50%;display:inline-block;margin-right:8px;background:var(--muted)}
-.dot.on{background:var(--accent)}.dot.paused{background:var(--warn)}
-button{border:1px solid var(--border);background:var(--card);color:var(--text);padding:8px 14px;border-radius:9px;cursor:pointer;font-size:13px;font-weight:500}
-button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
-.code{font-size:28px;font-weight:700;letter-spacing:6px;font-family:monospace;margin:8px 0}
-.muted{color:var(--muted);font-size:13px}
-.hist{display:grid;gap:10px}.item{border:1px solid var(--border);border-radius:10px;padding:12px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
-.item pre{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;font-size:14px;max-height:110px;overflow:hidden}
-.item img{max-width:220px;max-height:120px;border-radius:8px;border:1px solid var(--border)}
-input.search{flex:1;min-width:200px;padding:8px 12px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:14px;outline:none}
-.tabs{display:flex;gap:6px}.tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+const indexHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipBridge</title><style>
+:root{--bg:#f2f2f7;--card:#ffffff;--field:#e5e5ea;--text:#000000;--muted:#8e8e93;--border:#e5e5ea;--accent:#007aff;--ok:#34c759;--warn:#ff9500;--danger:#ff3b30}
+@media(prefers-color-scheme:dark){:root{--bg:#000000;--card:#1c1c1e;--field:#2c2c2e;--text:#ffffff;--muted:#8e8e93;--border:#38383a}}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;background:var(--bg);color:var(--text);padding:28px 20px;-webkit-font-smoothing:antialiased}
+.wrap{max-width:720px;margin:0 auto;display:grid;gap:18px}
+h1{margin:0 4px 2px;font-size:28px;font-weight:700;letter-spacing:-.02em}
+.card{background:var(--card);border-radius:16px;padding:16px 18px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:9px;background:var(--muted)}
+.dot.on{background:var(--ok)}.dot.paused{background:var(--warn)}
+button{border:none;background:var(--bg);color:var(--accent);padding:8px 14px;border-radius:10px;cursor:pointer;font-size:14px;font-weight:600;transition:transform 90ms ease-out,opacity 90ms ease-out}
+button:active{transform:scale(0.97);opacity:.75}
+button.primary{background:var(--accent);color:#fff}
+button.danger{color:var(--danger)}
+.code{font-size:28px;font-weight:700;letter-spacing:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin:8px 0}
+.muted{color:var(--muted);font-size:12px}
+.hist{display:grid;gap:0}.item{border-top:1px solid var(--border);padding:12px 2px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.item:first-child{border-top:none;padding-top:4px}
+.item pre{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;font-size:15px;line-height:1.45;max-height:110px;overflow:hidden}
+.item img{max-width:220px;max-height:120px;border-radius:10px}
+input.search{flex:1;min-width:200px;padding:9px 13px;border-radius:10px;border:none;background:var(--field);color:var(--text);font-size:15px;outline:none}
+.tabs{display:flex;gap:6px}.tabs button.active{background:var(--accent);color:#fff}
 </style></head><body><div class="wrap">
+<h1>ClipBridge</h1>
 <div class="card"><div class="row"><div><span id="dot" class="dot"></span><strong id="st">加载中…</strong><div class="muted" id="net"></div></div>
 <div class="row"><button id="btnPause" onclick="togglePause()">暂停同步</button><button class="primary" onclick="startPair()">开启配对 (120秒)</button></div></div><div id="devList" class="row" style="margin-top:10px;justify-content:flex-start;gap:8px"></div></div>
 <div id="pairCard" class="card" style="display:none"><div class="row"><div><strong>配对红米手机</strong><div class="code" id="pCode">------</div><div class="muted" id="pHint"></div><div style="margin-top:10px"><button onclick="stopPair()">关闭配对窗口</button></div></div><img id="qr" width="180" height="180" style="border-radius:10px;background:#fff;padding:6px"></div></div>
