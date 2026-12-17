@@ -13,6 +13,9 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"clipbridge/internal/auth"
 	"clipbridge/internal/clipboard"
@@ -27,7 +30,25 @@ import (
 func main() {
 	configDir := flag.String("config-dir", "", "config directory")
 	headless := flag.Bool("headless", false, "run without system tray")
+	pairOnce := flag.Bool("pair-once", false, "open a single 120s pairing window on startup (headless test helper)")
 	flag.Parse()
+
+	// Prevent duplicate ClipBridge instances from fighting over ports 28473/28474.
+	if !*headless {
+		if mutexName, err := windows.UTF16PtrFromString("Local\\ClipBridgeSingleInstance"); err == nil {
+			h, err := windows.CreateMutex(nil, false, mutexName)
+			if err == windows.ERROR_ALREADY_EXISTS {
+				if h != 0 {
+					_ = windows.CloseHandle(h)
+				}
+				return
+			}
+			if h != 0 {
+				defer windows.CloseHandle(h)
+			}
+		}
+		_ = unsafe.Sizeof(0)
+	}
 
 	dir := *configDir
 	if dir == "" {
@@ -155,6 +176,10 @@ func main() {
 	}
 	if *headless {
 		log.Printf("ClipBridge headless started. Panel: %s", panelURL)
+		if *pairOnce {
+			pInfo := authMgr.StartPairing()
+			log.Printf("PAIR_WINDOW_OPEN code=%s fp16=%s", pInfo.Code, pInfo.CertFP[:16])
+		}
 	}
 
 	if err := disc.Start(ctx); err != nil {
