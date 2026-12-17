@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 	"unsafe"
@@ -32,6 +33,10 @@ func main() {
 	headless := flag.Bool("headless", false, "run without system tray")
 	pairOnce := flag.Bool("pair-once", false, "open a single 120s pairing window on startup (headless test helper)")
 	flag.Parse()
+
+	// 收紧 Go 堆内存策略，降低常驻后台占用（不影响同步延迟与搜索性能）。
+	debug.SetGCPercent(20)
+	debug.SetMemoryLimit(12 << 20)
 
 	// Prevent duplicate ClipBridge instances from fighting over ports 28473/28474.
 	if !*headless {
@@ -203,6 +208,7 @@ func main() {
 		<-sigCh
 		cancel()
 	}()
+	go startMemoryTrimmer(ctx)
 
 	if *headless {
 		<-ctx.Done()
@@ -257,6 +263,38 @@ func newID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+var procSetProcessWorkingSetSize = windows.NewLazySystemDLL("kernel32.dll").NewProc("SetProcessWorkingSetSize")
+
+func trimProcessMemory() {
+	debug.FreeOSMemory()
+	h, err := windows.GetCurrentProcess()
+	if err == nil {
+		negOne := ^uintptr(0)
+		_, _, _ = procSetProcessWorkingSetSize.Call(uintptr(h), negOne, negOne)
+	}
+}
+
+func startMemoryTrimmer(ctx context.Context) {
+	first := time.NewTimer(15 * time.Second)
+	defer first.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-first.C:
+		trimProcessMemory()
+	}
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			trimProcessMemory()
+		}
+	}
 }
 
 func explorerExePath() string {

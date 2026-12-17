@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -82,6 +83,7 @@ internal fun buildPinnedClient(
     return OkHttpClient.Builder()
         .sslSocketFactory(sslContext.socketFactory, trustManager)
         .hostnameVerifier { _, _ -> true }
+        .connectionPool(ConnectionPool(1, 30, TimeUnit.SECONDS))
         .connectTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(if (forUpload) 0L else 10L, TimeUnit.SECONDS)
         .readTimeout(if (forWebSocket) 0L else if (forUpload) 120L else 15L, TimeUnit.SECONDS)
@@ -176,7 +178,9 @@ class SyncWebSocketClient {
         val old = webSocket
         webSocket = null
         old?.let { runCatching { it.cancel() } }
-        pinnedClient?.let { runCatching { it.connectionPool.evictAll() } }
+        val oldClient = pinnedClient
+        pinnedClient = null
+        releaseClient(oldClient)
 
         _state.value = State.CONNECTING
 
@@ -349,7 +353,17 @@ class SyncWebSocketClient {
         webSocket = null
         ws?.let { runCatching { it.close(1000, "client disconnect") } }
 
+        val oldClient = pinnedClient
+        pinnedClient = null
+        releaseClient(oldClient)
+
         _state.value = State.DISCONNECTED
+    }
+
+    private fun releaseClient(c: OkHttpClient?) {
+        if (c == null) return
+        runCatching { c.connectionPool.evictAll() }
+        runCatching { c.dispatcher.executorService.shutdown() }
     }
 
     private fun startPing(ws: WebSocket) {

@@ -2,6 +2,8 @@ package com.clipbridge.app.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -27,13 +29,13 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import com.clipbridge.app.clip.ClipboardWriter
 import com.clipbridge.app.data.AppPrefs
 import com.clipbridge.app.data.CryptoUtil
@@ -55,7 +57,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
+
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private companion object {
         val COLOR_BG = Color.parseColor("#F2F2F7")
@@ -122,17 +126,17 @@ class MainActivity : AppCompatActivity() {
             startSyncService(SyncForegroundService.ACTION_START)
         }
 
-        lifecycleScope.launch {
+        uiScope.launch {
             SyncForegroundService.status.collectLatest { st ->
                 updateStatusUi(st)
             }
         }
-        lifecycleScope.launch {
+        uiScope.launch {
             HistoryStore.items.collectLatest { list ->
                 renderHistory(list)
             }
         }
-        lifecycleScope.launch {
+        uiScope.launch {
             HistoryStore.totalCount.collectLatest { count ->
                 tvHistoryHeader.text = if (count > 0) "历史记录 · $count" else "历史记录"
             }
@@ -142,6 +146,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        uiScope.cancel()
         Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
     }
 
@@ -394,7 +399,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestRootOrShizukuPermission() {
-        lifecycleScope.launch {
+        uiScope.launch {
             val rootOk = withContext(Dispatchers.IO) {
                 runCatching {
                     val p = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
@@ -424,7 +429,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun discoverPairingPc() {
         tvDiscoverInfo.text = "正在扫描局域网电脑…"
-        lifecycleScope.launch {
+        uiScope.launch {
             val hash16 = CryptoUtil.deviceIdHash16(prefs.deviceId)
             val found = withContext(Dispatchers.IO) {
                 LanDiscoverer(this@MainActivity).discover(hash16, 2500L)
@@ -465,7 +470,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun executePairing(ip: String, port: Int, code: String) {
-        lifecycleScope.launch {
+        uiScope.launch {
             val res = withContext(Dispatchers.IO) {
                 pairWithPC(
                     ip = ip,

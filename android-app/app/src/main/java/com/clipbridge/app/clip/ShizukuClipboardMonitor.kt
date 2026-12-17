@@ -72,12 +72,14 @@ class ShizukuClipboardMonitor(
         }
     }
 
-    fun isShizukuAvailable(): Boolean = isRootActive || try {
+    private fun isShizukuBinderGranted(): Boolean = try {
         Shizuku.pingBinder() &&
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
     } catch (_: Throwable) {
         false
     }
+
+    fun isShizukuAvailable(): Boolean = isRootActive || isShizukuBinderGranted()
 
     fun start() {
         if (localListener == null) {
@@ -89,13 +91,18 @@ class ShizukuClipboardMonitor(
                 Log.w(TAG, "addPrimaryClipChangedListener failed", t)
             }
         }
-        startRootDaemonIfAvailable()
-        if (!isRootActive && isShizukuAvailable()) {
+        // 优先走 Shizuku（复用已有系统通道，零额外 JVM 内存开销）；仅无 Shizuku 时才回退 RootClipDaemon。
+        var shizukuRegistered = false
+        if (isShizukuBinderGranted()) {
             try {
                 registerShizukuListener()
+                shizukuRegistered = shizukuListenerProxy != null || clipListenerBinder != null
             } catch (t: Throwable) {
                 Log.w(TAG, "shizuku register failed", t)
             }
+        }
+        if (!shizukuRegistered) {
+            startRootDaemonIfAvailable()
         }
     }
 
