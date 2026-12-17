@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"clipbridge/internal/auth"
@@ -31,6 +32,8 @@ type Panel struct {
 	srv        *server.Server
 	onCopyItem func(history.Item)
 	token      string
+	otkMu      sync.Mutex
+	otkMap     map[string]time.Time
 	addr       string
 	httpSrv    *http.Server
 }
@@ -45,7 +48,39 @@ func New(cfg *config.Store, authMgr *auth.Manager, hist *history.Ring, srv *serv
 		srv:        srv,
 		onCopyItem: onCopyItem,
 		token:      hex.EncodeToString(b),
+		otkMap:     make(map[string]time.Time),
 	}
+}
+
+func (p *Panel) issueOneTimeKey() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	k := hex.EncodeToString(b)
+	now := time.Now()
+	p.otkMu.Lock()
+	for old, exp := range p.otkMap {
+		if now.After(exp) {
+			delete(p.otkMap, old)
+		}
+	}
+	p.otkMap[k] = now.Add(30 * time.Second)
+	p.otkMu.Unlock()
+	return k
+}
+
+func (p *Panel) consumeOneTimeKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	now := time.Now()
+	p.otkMu.Lock()
+	defer p.otkMu.Unlock()
+	exp, ok := p.otkMap[k]
+	if !ok {
+		return false
+	}
+	delete(p.otkMap, k)
+	return !now.After(exp)
 }
 
 func (p *Panel) Start(ctx context.Context) (string, error) {
@@ -67,6 +102,7 @@ func (p *Panel) Start(ctx context.Context) (string, error) {
 	mux.HandleFunc("/api/history/clear", p.withSecurity(p.handleHistoryClear))
 	mux.HandleFunc("/api/files", p.withSecurity(p.handleFiles))
 	mux.HandleFunc("/api/files/open", p.withSecurity(p.handleFileOpen))
+	mux.HandleFunc("/api/devices/revoke", p.withSecurity(p.handleDeviceRevoke))
 
 	p.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
@@ -76,14 +112,14 @@ func (p *Panel) Start(ctx context.Context) (string, error) {
 		_ = p.httpSrv.Shutdown(shCtx)
 	}()
 	go func() { _ = p.httpSrv.Serve(ln) }()
-	return fmt.Sprintf("http://%s/?t=%s", p.addr, p.token), nil
+	return fmt.Sprintf("http://%s/", p.addr), nil
 }
 
 func (p *Panel) OpenBrowser() {
 	if p.addr == "" {
 		return
 	}
-	u := fmt.Sprintf("http://%s/?t=%s", p.addr, p.token)
+	u := fmt.Sprintf("http://%s/?otk=%s", p.addr, p.issueOneTimeKey())
 	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
 }
 
@@ -102,7 +138,9 @@ func (p *Panel) withSecurity(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		if r.URL.Path == "/" {
-			if qt := r.URL.Query().Get("t"); qt != "" && subtle.ConstantTimeCompare([]byte(qt), []byte(p.token)) == 1 {
+			otk := r.URL.Query().Get("otk")
+			qt := r.URL.Query().Get("t")
+			if p.consumeOneTimeKey(otk) || (qt != "" && subtle.ConstantTimeCompare([]byte(qt), []byte(p.token)) == 1) {
 				http.SetCookie(w, &http.Cookie{
 					Name:     "cb_token",
 					Value:    p.token,
@@ -127,6 +165,8 @@ func (p *Panel) withSecurity(next http.HandlerFunc) http.HandlerFunc {
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
 		w.Header().Set("Cache-Control", "no-store")
 		next(w, r)
 	}
@@ -144,13 +184,21 @@ func (p *Panel) handleStatus(w http.ResponseWriter, r *http.Request) {
 			exp = 0
 		}
 		code = pInfo.Code
-		if len(pInfo.CertFP) >= 8 {
+		if len(pInfo.CertFP) >= 16 {
+			fp := strings.ToUpper(pInfo.CertFP[:16])
+			fpShort = fp[0:4] + "-" + fp[4:8] + "-" + fp[8:12] + "-" + fp[12:16]
+		} else if len(pInfo.CertFP) >= 8 {
 			fpShort = strings.ToUpper(pInfo.CertFP[:8])
 		}
 	}
 	paired := make([]string, 0, len(c.PairedDevices))
+	pairedList := make([]map[string]any, 0, len(c.PairedDevices))
 	for _, d := range c.PairedDevices {
 		paired = append(paired, d.Name)
+		pairedList = append(pairedList, map[string]any{
+			"id":   d.DeviceID,
+			"name": d.Name,
+		})
 	}
 	writeJSON(w, map[string]any{
 		"connected_peers": p.srv.ConnectedPeers(),
@@ -163,9 +211,28 @@ func (p *Panel) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"cert_fp_short":   fpShort,
 		"pair_expires_in": exp,
 		"paired_devices":  paired,
+		"paired_list":     pairedList,
 		"receive_dir":     c.ReceiveDir,
 		"history_count":   p.hist.Count(),
 	})
+}
+
+func (p *Panel) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		http.Error(w, "missing id", http.StatusBadRequest)
+		return
+	}
+	if err := p.cfg.RemovePairedDevice(id); err != nil {
+		http.Error(w, "revoke failed", http.StatusInternalServerError)
+		return
+	}
+	p.srv.DisconnectDevice(id)
+	writeJSON(w, map[string]any{"ok": true})
 }
 
 func (p *Panel) handlePairStart(w http.ResponseWriter, r *http.Request) {
@@ -222,6 +289,9 @@ func (p *Panel) handlePause(w http.ResponseWriter, r *http.Request) {
 
 func (p *Panel) handleHistory(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if qr := []rune(q); len(qr) > 128 {
+		q = string(qr[:128])
+	}
 	itemType := strings.TrimSpace(r.URL.Query().Get("type"))
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -375,7 +445,7 @@ input.search{flex:1;min-width:200px;padding:8px 12px;border-radius:9px;border:1p
 .tabs{display:flex;gap:6px}.tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
 </style></head><body><div class="wrap">
 <div class="card"><div class="row"><div><span id="dot" class="dot"></span><strong id="st">加载中…</strong><div class="muted" id="net"></div></div>
-<div class="row"><button id="btnPause" onclick="togglePause()">暂停同步</button><button class="primary" onclick="startPair()">开启配对 (120秒)</button></div></div></div>
+<div class="row"><button id="btnPause" onclick="togglePause()">暂停同步</button><button class="primary" onclick="startPair()">开启配对 (120秒)</button></div></div><div id="devList" class="row" style="margin-top:10px;justify-content:flex-start;gap:8px"></div></div>
 <div id="pairCard" class="card" style="display:none"><div class="row"><div><strong>配对红米手机</strong><div class="code" id="pCode">------</div><div class="muted" id="pHint"></div><div style="margin-top:10px"><button onclick="stopPair()">关闭配对窗口</button></div></div><img id="qr" width="180" height="180" style="border-radius:10px;background:#fff;padding:6px"></div></div>
 <div class="card"><div class="row" style="margin-bottom:10px"><div><strong>最近接收的文件</strong><div class="muted" id="recvDir"></div></div><button onclick="openDir()">打开下载目录</button></div><div id="files" class="hist"></div></div>
 <div class="card"><div class="row" style="margin-bottom:12px"><strong id="histTitle">剪贴板历史（无限制）</strong><button onclick="clearHist()">清空历史</button></div>
@@ -412,6 +482,9 @@ async function refresh(){
   else if(s.connected_peers&&s.connected_peers.length){dot.className='dot on';st.textContent='已连接: '+s.connected_peers.join(', ');}
   else{dot.className='dot';st.textContent='等待红米连入 WiFi 自动连接…';}
   net.textContent='本机局域网地址: '+s.lan_ip+':'+s.ws_port+' · 已配对设备: '+(s.paired_devices.length?s.paired_devices.join(', '):'无');
+  const dl=document.getElementById('devList');
+  const pl=s.paired_list||[];
+  dl.innerHTML=pl.map(d=>'<button data-revoke-id="'+esc(d.id)+'" title="撤销并立即断开">撤销 '+esc(d.name)+' ✕</button>').join('');
   document.getElementById('btnPause').textContent=s.paused?'恢复同步':'暂停同步';
   const pc=document.getElementById('pairCard');
   if(s.pairing_active){pc.style.display='block';document.getElementById('pCode').textContent=s.pair_code;document.getElementById('pHint').textContent='在红米 ClipBridge 点「自动搜索电脑」· 核对安全指纹: '+s.cert_fp_short+' · 剩余 '+s.pair_expires_in+' 秒';document.getElementById('qr').src='/api/pair/qr?ts='+Math.floor(Date.now()/5000);}
@@ -420,7 +493,8 @@ async function refresh(){
 }
 document.addEventListener('click',e=>{
   const b=e.target.closest('button[data-copy-id]');if(b){reCopy(b.getAttribute('data-copy-id'));return;}
-  const f=e.target.closest('button[data-open-file]');if(f){openFile(f.getAttribute('data-open-file'));}
+  const f=e.target.closest('button[data-open-file]');if(f){openFile(f.getAttribute('data-open-file'));return;}
+  const r=e.target.closest('button[data-revoke-id]');if(r){revokeDev(r.getAttribute('data-revoke-id'));}
 });
 function esc(s){return (s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 async function startPair(){await fetch('/api/pair/start',{method:'POST'});refresh();}
@@ -429,6 +503,7 @@ async function togglePause(){await fetch('/api/pause',{method:'POST'});refresh()
 async function reCopy(id){await fetch('/api/history/copy?id='+encodeURIComponent(id),{method:'POST'});}
 async function openFile(id){await fetch('/api/files/open?id='+encodeURIComponent(id),{method:'POST'});}
 async function openDir(){await fetch('/api/files/open?dir=1',{method:'POST'});}
+async function revokeDev(id){if(confirm('确定撤销该设备并立即断开连接？')){await fetch('/api/devices/revoke?id='+encodeURIComponent(id),{method:'POST'});refresh();}}
 async function clearHist(){await fetch('/api/history/clear',{method:'POST'});refresh();}
 refresh();setInterval(refresh,3000);
 </script></body></html>`

@@ -171,6 +171,7 @@ func (s *Service) udpLoop(ctx context.Context, conn *net.UDPConn) {
 	}()
 
 	buf := make([]byte, maxUDPPacketBytes)
+	sem := make(chan struct{}, 32)
 	for {
 		n, addr, err := conn.ReadFromUDP(buf)
 		if err != nil {
@@ -182,9 +183,17 @@ func (s *Service) udpLoop(ctx context.Context, conn *net.UDPConn) {
 		if n <= 0 || n > maxUDPPacketBytes || addr == nil {
 			continue
 		}
-		packet := make([]byte, n)
-		copy(packet, buf[:n])
-		go s.handleUDPPacket(conn, packet, addr)
+		select {
+		case sem <- struct{}{}:
+			packet := make([]byte, n)
+			copy(packet, buf[:n])
+			go func() {
+				defer func() { <-sem }()
+				s.handleUDPPacket(conn, packet, addr)
+			}()
+		default:
+			// Drop excess UDP flood packets when worker pool is saturated.
+		}
 	}
 }
 

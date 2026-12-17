@@ -64,12 +64,15 @@ class SyncForegroundService : Service() {
         private val _status = MutableStateFlow(ServiceStatus())
         val status: StateFlow<ServiceStatus> = _status.asStateFlow()
 
-        private val uploadQueue = Channel<List<PendingUpload>>(Channel.UNLIMITED)
+        private val uploadQueue = Channel<List<PendingUpload>>(capacity = 8)
 
-        fun enqueueUploads(batch: List<PendingUpload>) {
-            if (batch.isNotEmpty()) {
-                uploadQueue.trySend(batch)
+        fun enqueueUploads(batch: List<PendingUpload>): Boolean {
+            if (batch.isEmpty()) return false
+            val ok = uploadQueue.trySend(batch).isSuccess
+            if (!ok) {
+                batch.forEach { runCatching { it.pfd.close() } }
             }
+            return ok
         }
     }
 

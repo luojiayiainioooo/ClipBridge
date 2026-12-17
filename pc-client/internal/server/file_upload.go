@@ -21,9 +21,22 @@ import (
 )
 
 const (
-	maxFileUploadBytes int64 = 4 * 1024 * 1024 * 1024 // 4 GiB
-	copyBufSize              = 32 * 1024
+	maxFileUploadBytes int64  = 4 * 1024 * 1024 * 1024 // 4 GiB
+	minFreeDiskBytes   uint64 = 512 * 1024 * 1024      // 512 MiB reserve
+	copyBufSize               = 32 * 1024
 )
+
+func hasEnoughDiskSpace(dir string) bool {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return false
+	}
+	var freeAvail, totalBytes, totalFree uint64
+	if err := windows.GetDiskFreeSpaceEx(p, &freeAvail, &totalBytes, &totalFree); err != nil {
+		return true // Fail open only if OS volume query unsupported on virtual FS
+	}
+	return freeAvail >= minFreeDiskBytes
+}
 
 var windowsReservedNames = map[string]struct{}{
 	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
@@ -140,6 +153,10 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 	realDir, err := filepath.EvalSymlinks(recvDir)
 	if err != nil {
 		http.Error(w, "receive directory invalid", http.StatusInternalServerError)
+		return
+	}
+	if !hasEnoughDiskSpace(realDir) {
+		http.Error(w, "insufficient disk space", http.StatusInsufficientStorage)
 		return
 	}
 

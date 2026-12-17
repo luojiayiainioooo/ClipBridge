@@ -173,6 +173,7 @@ func (m *Manager) StartPairing() PairingInfo {
 
 	m.mu.Lock()
 	m.pairing = &info
+	m.pairFailures = 0
 	m.mu.Unlock()
 
 	return info
@@ -182,6 +183,7 @@ func (m *Manager) StartPairing() PairingInfo {
 func (m *Manager) StopPairing() {
 	m.mu.Lock()
 	m.pairing = nil
+	m.pairFailures = 0
 	m.mu.Unlock()
 }
 
@@ -195,6 +197,7 @@ func (m *Manager) IsPairingActive() bool {
 	}
 	if time.Now().After(m.pairing.ExpiresAt) {
 		m.pairing = nil
+		m.pairFailures = 0
 		return false
 	}
 	return true
@@ -210,6 +213,7 @@ func (m *Manager) CurrentPairing() (PairingInfo, bool) {
 	}
 	if time.Now().After(m.pairing.ExpiresAt) {
 		m.pairing = nil
+		m.pairFailures = 0
 		return PairingInfo{}, false
 	}
 	return *m.pairing, true
@@ -325,6 +329,9 @@ func (m *Manager) VerifyWSAuth(sharedKey, deviceID, tsStr, nonce, sig string) er
 
 	if seen, ok := m.nonces[nonce]; ok && current-seen <= nonceTTLSeconds {
 		return errors.New("auth: nonce replay detected")
+	}
+	if len(m.nonces) >= 4096 {
+		return errors.New("auth: nonce cache full")
 	}
 
 	m.nonces[nonce] = current

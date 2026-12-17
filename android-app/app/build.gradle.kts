@@ -1,6 +1,16 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
+fun signingProp(propKey: String, envKey: String): String =
+    (localProps.getProperty(propKey) ?: System.getenv(envKey) ?: "").trim()
 
 android {
     namespace = "com.clipbridge.app"
@@ -10,11 +20,23 @@ android {
         applicationId = "com.clipbridge.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val storePath = signingProp("clipbridge.storeFile", "CLIPBRIDGE_STORE_FILE")
+            if (storePath.isNotEmpty()) {
+                storeFile = file(storePath)
+                storePassword = signingProp("clipbridge.storePassword", "CLIPBRIDGE_STORE_PASSWORD")
+                keyAlias = signingProp("clipbridge.keyAlias", "CLIPBRIDGE_KEY_ALIAS")
+                keyPassword = signingProp("clipbridge.keyPassword", "CLIPBRIDGE_KEY_PASSWORD")
+            }
         }
     }
 
@@ -26,7 +48,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            val relCfg = signingConfigs.getByName("release")
+            if (relCfg.storeFile != null && relCfg.storeFile!!.exists()) {
+                signingConfig = relCfg
+            }
         }
     }
 

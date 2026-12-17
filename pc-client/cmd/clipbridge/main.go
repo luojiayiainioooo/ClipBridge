@@ -194,7 +194,7 @@ func main() {
 				recvDir = config.DefaultDownloadsDir()
 			}
 			_ = os.MkdirAll(recvDir, 0o755)
-			_ = exec.Command("explorer.exe", recvDir).Start()
+			_ = exec.Command(explorerExePath(), filepath.Clean(recvDir)).Start()
 		},
 		OnStartPairing: func() {
 			authMgr.StartPairing()

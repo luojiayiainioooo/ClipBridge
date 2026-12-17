@@ -3,14 +3,22 @@ package com.clipbridge.app.data
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
 import javax.crypto.Mac
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class AppPrefs(context: Context) {
@@ -36,9 +44,21 @@ class AppPrefs(context: Context) {
         }
 
     var sharedKey: String
-        get() = prefs.getString(KEY_SHARED_KEY, "") ?: ""
+        get() {
+            val raw = prefs.getString(KEY_SHARED_KEY, "") ?: ""
+            if (raw.isEmpty()) return ""
+            if (!raw.startsWith(KS_PREFIX)) {
+                val enc = KeystoreSecretBox.encrypt(raw)
+                if (enc != raw) {
+                    prefs.edit().putString(KEY_SHARED_KEY, enc).apply()
+                }
+                return raw
+            }
+            return KeystoreSecretBox.decrypt(raw)
+        }
         set(value) {
-            prefs.edit().putString(KEY_SHARED_KEY, value).apply()
+            val toStore = if (value.isEmpty()) "" else KeystoreSecretBox.encrypt(value)
+            prefs.edit().putString(KEY_SHARED_KEY, toStore).apply()
         }
 
     var pcCertFp: String
@@ -79,11 +99,13 @@ class AppPrefs(context: Context) {
             .putString(KEY_SHARED_KEY, "")
             .putString(KEY_PC_CERT_FP, "")
             .putString(KEY_PC_NAME, "")
+            .putString(KEY_LAST_PC_IP, "")
             .apply()
     }
 
     companion object {
         private const val PREFS_NAME = "clipbridge_prefs"
+        private const val KS_PREFIX = "ks1:"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_SHARED_KEY = "shared_key"
@@ -93,6 +115,49 @@ class AppPrefs(context: Context) {
         private const val KEY_LAST_PC_PORT = "last_pc_port"
         private const val KEY_PAUSED = "paused"
         private const val DEFAULT_PORT = 28474
+    }
+}
+
+private object KeystoreSecretBox {
+    private const val ALIAS = "clipbridge_shared_key_aes"
+    private const val PREFIX = "ks1:"
+
+    private fun getOrCreateKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        kg.init(
+            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return kg.generateKey()
+    }
+
+    fun encrypt(plain: String): String = runCatching {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + ct.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ct, 0, combined, iv.size, ct.size)
+        PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
+    }.getOrDefault(plain)
+
+    fun decrypt(stored: String): String {
+        if (!stored.startsWith(PREFIX)) return stored
+        return runCatching {
+            val combined = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
+            if (combined.size <= 12) return ""
+            val iv = combined.copyOfRange(0, 12)
+            val ct = combined.copyOfRange(12, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrDefault("")
     }
 }
 

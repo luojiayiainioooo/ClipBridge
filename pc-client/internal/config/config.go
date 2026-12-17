@@ -153,12 +153,21 @@ func (s *Store) load() error {
 		}
 	}
 	cfg.applyDefaults()
+	for id, d := range cfg.PairedDevices {
+		d.SharedKey = unprotectSecret(d.SharedKey)
+		cfg.PairedDevices[id] = d
+	}
 	s.cfg = cfg
 	return nil
 }
 
 func (s *Store) saveLocked() error {
-	data, err := json.MarshalIndent(s.cfg, "", "  ")
+	toDisk := s.cfg.clone()
+	for id, d := range toDisk.PairedDevices {
+		d.SharedKey = protectSecret(d.SharedKey)
+		toDisk.PairedDevices[id] = d
+	}
+	data, err := json.MarshalIndent(toDisk, "", "  ")
 	if err != nil {
 		return fmt.Errorf("config: marshal: %w", err)
 	}

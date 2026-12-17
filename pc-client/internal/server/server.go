@@ -85,6 +85,7 @@ type Server struct {
 	mu         sync.Mutex
 	fileMu     sync.Mutex
 	uploadSem  chan struct{}
+	pendingWS  int
 	clients    map[*wsClient]struct{}
 	httpServer *http.Server
 	stopCh     chan struct{}
@@ -129,7 +130,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	tlsCfg := &tls.Config{
 		Certificates: []tls.Certificate{s.tlsCert},
-		MinVersion:   tls.VersionTLS12,
+		MinVersion:   tls.VersionTLS13,
 	}
 	tlsLn := tls.NewListener(ln, tlsCfg)
 	srv := &http.Server{
@@ -194,12 +195,33 @@ func (s *Server) ConnectedPeers() []string {
 	return out
 }
 
+// DisconnectDevice immediately closes all active WebSocket connections for deviceID.
+func (s *Server) DisconnectDevice(deviceID string) {
+	if deviceID == "" {
+		return
+	}
+	s.mu.Lock()
+	var targets []*wsClient
+	for c := range s.clients {
+		if c.deviceID == deviceID {
+			targets = append(targets, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range targets {
+		_ = c.conn.Close()
+	}
+}
+
 func (s *Server) addClient(c *wsClient) int {
 	s.mu.Lock()
 	if s.clients == nil {
 		s.clients = make(map[*wsClient]struct{})
 	}
 	s.clients[c] = struct{}{}
+	if s.pendingWS > 0 {
+		s.pendingWS--
+	}
 	n := len(s.clients)
 	s.mu.Unlock()
 	return n
@@ -312,13 +334,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Atomically reserve a connection slot to avoid concurrent upgrade races beyond 8 clients.
 	s.mu.Lock()
-	activeClients := len(s.clients)
-	s.mu.Unlock()
-	if activeClients >= 8 {
+	if len(s.clients)+s.pendingWS >= 8 {
+		s.mu.Unlock()
 		http.Error(w, "too many connections", http.StatusTooManyRequests)
 		return
 	}
+	s.pendingWS++
+	s.mu.Unlock()
 
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  1024,
@@ -329,6 +353,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		s.mu.Lock()
+		if s.pendingWS > 0 {
+			s.pendingWS--
+		}
+		s.mu.Unlock()
 		return
 	}
 

@@ -23,6 +23,21 @@ object RootClipDaemon {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        // Exit immediately if parent process dies/closes stdin pipe (prevents orphan daemon memory leaks).
+        if (!args.contains("--probe")) {
+            Thread({
+                try {
+                    while (System.`in`.read() != -1) {
+                        // Drain keepalive bytes if any
+                    }
+                } catch (_: Throwable) {
+                }
+                System.exit(0)
+            }, "parent-watchdog").apply {
+                isDaemon = true
+                start()
+            }
+        }
         try {
             Looper.prepareMainLooper()
             val smClass = Class.forName("android.os.ServiceManager")

@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.os.Parcel
 import android.util.Base64
 import android.util.Log
+import com.clipbridge.app.net.FileUploader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -102,12 +103,19 @@ class ShizukuClipboardMonitor(
         rootJob = scope.launch {
             while (isActive) {
                 val apkPath = context.applicationInfo.sourceDir
-                val cmd = "CLASSPATH='$apkPath' /system/bin/app_process64 /system/bin com.clipbridge.app.clip.RootClipDaemon"
+                if (!apkPath.startsWith("/data/app/") || apkPath.any { it == '\'' || it == '"' || it == ';' || it == '`' || it == '$' || it == '\n' }) {
+                    Log.w(TAG, "RootClipDaemon: unexpected apkPath")
+                    break
+                }
                 var proc: Process? = null
                 try {
-                    proc = ProcessBuilder("su", "1000", "-c", cmd)
-                        .redirectErrorStream(false)
-                        .start()
+                    val pb = ProcessBuilder(
+                        "su", "1000", "-c",
+                        "exec /system/bin/app_process64 /system/bin com.clipbridge.app.clip.RootClipDaemon"
+                    )
+                    pb.environment()["CLASSPATH"] = apkPath
+                    pb.redirectErrorStream(false)
+                    proc = pb.start()
                     rootProcess = proc
                     val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
                     var line: String?
@@ -134,8 +142,11 @@ class ShizukuClipboardMonitor(
                                 "uri" -> {
                                     val uriStr = obj.optString("uri")
                                     if (uriStr.isNotEmpty()) {
-                                        val payload = handleImageUri(Uri.parse(uriStr))
-                                        if (payload != null) onClipChanged(payload)
+                                        val parsed = Uri.parse(uriStr)
+                                        if (FileUploader.isAllowedShareUri(context, parsed)) {
+                                            val payload = handleImageUri(parsed)
+                                            if (payload != null) onClipChanged(payload)
+                                        }
                                     }
                                 }
                             }
@@ -148,6 +159,7 @@ class ShizukuClipboardMonitor(
                     break
                 } finally {
                     isRootActive = false
+                    runCatching { proc?.outputStream?.close() }
                     runCatching { proc?.destroy() }
                     if (rootProcess === proc) rootProcess = null
                 }
@@ -159,6 +171,7 @@ class ShizukuClipboardMonitor(
     fun stop() {
         rootJob?.cancel()
         rootJob = null
+        runCatching { rootProcess?.outputStream?.close() }
         runCatching { rootProcess?.destroy() }
         rootProcess = null
         isRootActive = false

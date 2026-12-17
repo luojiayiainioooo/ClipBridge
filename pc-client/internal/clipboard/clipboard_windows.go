@@ -505,7 +505,60 @@ type rawClipSnapshot struct {
 	text string
 }
 
+var (
+	sensitiveFmtOnce    sync.Once
+	fmtExcludeMonitor   uint32
+	fmtCanIncludeHist   uint32
+	fmtViewerIgnore     uint32
+)
+
+func initSensitiveFormats() {
+	sensitiveFmtOnce.Do(func() {
+		reg := func(name string) uint32 {
+			p, err := windows.UTF16PtrFromString(name)
+			if err != nil {
+				return 0
+			}
+			r, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(p)))
+			runtime.KeepAlive(p)
+			return uint32(r)
+		}
+		fmtExcludeMonitor = reg("ExcludeClipboardContentFromMonitorProcessing")
+		fmtCanIncludeHist = reg("CanIncludeInClipboardHistory")
+		fmtViewerIgnore = reg("Clipboard Viewer Ignore")
+	})
+}
+
+func isClipboardSensitiveLocked() bool {
+	initSensitiveFormats()
+	if fmtExcludeMonitor != 0 {
+		if r, _, _ := procIsClipboardFormatAvailable.Call(uintptr(fmtExcludeMonitor)); r != 0 {
+			return true
+		}
+	}
+	if fmtViewerIgnore != 0 {
+		if r, _, _ := procIsClipboardFormatAvailable.Call(uintptr(fmtViewerIgnore)); r != 0 {
+			return true
+		}
+	}
+	if fmtCanIncludeHist != 0 {
+		if r, _, _ := procIsClipboardFormatAvailable.Call(uintptr(fmtCanIncludeHist)); r != 0 {
+			h, _, _ := procGetClipboardData.Call(uintptr(fmtCanIncludeHist))
+			if data, ok := readGlobalBytes(h, 16); ok && len(data) >= 4 {
+				val := uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16 | uint32(data[3])<<24
+				if val == 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (m *Monitor) readSnapshotLocked() (rawClipSnapshot, bool) {
+	if isClipboardSensitiveLocked() {
+		return rawClipSnapshot{}, false
+	}
 	if pngFmt := getPNGFormat(); pngFmt != 0 {
 		if r, _, _ := procIsClipboardFormatAvailable.Call(uintptr(pngFmt)); r != 0 {
 			h, _, _ := procGetClipboardData.Call(uintptr(pngFmt))

@@ -422,6 +422,18 @@ class MainActivity : AppCompatActivity() {
             toast("请先点击「自动搜索正在配对的电脑」以安全获取证书指纹")
             return
         }
+        val fpPreview = discoveredCertFp.take(16).uppercase().chunked(4).joinToString("-")
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("核对电脑安全指纹")
+            .setMessage("即将与 $ip:$port 建立加密绑定。\n\n证书指纹前 16 位：\n$fpPreview\n\n请确认与电脑配对页显示的指纹一致后继续。")
+            .setPositiveButton("指纹一致，确认配对") { _, _ ->
+                executePairing(ip, port, code)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun executePairing(ip: String, port: Int, code: String) {
         lifecycleScope.launch {
             val res = withContext(Dispatchers.IO) {
                 pairWithPC(
