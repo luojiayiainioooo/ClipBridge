@@ -41,6 +41,7 @@ func main() {
 				if h != 0 {
 					_ = windows.CloseHandle(h)
 				}
+				tray.NotifyRunningInstance()
 				return
 			}
 			if h != 0 {

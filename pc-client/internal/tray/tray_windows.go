@@ -99,11 +99,40 @@ var (
 	procShellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
 	procCreateBitmap     = gdi32.NewProc("CreateBitmap")
 	procDeleteObject     = gdi32.NewProc("DeleteObject")
-	procGetModuleHandle  = kernel32.NewProc("GetModuleHandleW")
+	procRegisterWindowMsg = user32.NewProc("RegisterWindowMessageW")
+	procFindWindow        = user32.NewProc("FindWindowW")
+	procGetModuleHandle   = kernel32.NewProc("GetModuleHandleW")
 
-	activeTray *Tray
-	activeMu   sync.Mutex
+	wmTaskbarCreated uint32
+	wmShowPanel      uint32
+	activeTray       *Tray
+	activeMu         sync.Mutex
 )
+
+func registerWindowMsg(name string) uint32 {
+	ptr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0
+	}
+	r, _, _ := procRegisterWindowMsg.Call(uintptr(unsafe.Pointer(ptr)))
+	return uint32(r)
+}
+
+// NotifyRunningInstance 通知已在后台运行的 ClipBridge 实例打开控制面板。
+func NotifyRunningInstance() {
+	cls, err := windows.UTF16PtrFromString("ClipBridgeTrayWnd")
+	if err != nil {
+		return
+	}
+	hwnd, _, _ := procFindWindow.Call(uintptr(unsafe.Pointer(cls)), 0)
+	if hwnd == 0 {
+		return
+	}
+	msgID := registerWindowMsg("ClipBridgeShowPanel")
+	if msgID != 0 {
+		procPostMessage.Call(hwnd, uintptr(msgID), 0, 0)
+	}
+}
 
 type wndClassEx struct {
 	cbSize        uint32
@@ -322,6 +351,16 @@ func trayWndProc(hwnd windows.Handle, m uint32, wParam, lParam uintptr) uintptr 
 		ret, _, _ := procDefWindowProc.Call(uintptr(hwnd), uintptr(m), wParam, lParam)
 		return ret
 	}
+	if wmTaskbarCreated != 0 && m == wmTaskbarCreated {
+		t.applyNotifyIcon(nimAdd)
+		return 0
+	}
+	if wmShowPanel != 0 && m == wmShowPanel {
+		if t.cb.OnOpenPanel != nil {
+			go t.cb.OnOpenPanel()
+		}
+		return 0
+	}
 	switch m {
 	case wmTrayIcon:
 		switch uint32(lParam) {
@@ -397,6 +436,9 @@ func (t *Tray) Run(ctx context.Context) error {
 			}
 		}
 	}()
+
+	wmTaskbarCreated = registerWindowMsg("TaskbarCreated")
+	wmShowPanel = registerWindowMsg("ClipBridgeShowPanel")
 
 	hInst, _, _ := procGetModuleHandle.Call(0)
 	className, _ := windows.UTF16PtrFromString("ClipBridgeTrayWnd")
