@@ -120,7 +120,15 @@ func (p *Panel) OpenBrowser() {
 	if p.addr == "" {
 		return
 	}
+	if FocusExistingWindow() {
+		return
+	}
 	u := fmt.Sprintf("http://%s/?otk=%s", p.addr, p.issueOneTimeKey())
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if err := exec.Command(exe, "--ui-window", u).Start(); err == nil {
+			return
+		}
+	}
 	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
 }
 
@@ -448,107 +456,223 @@ func (p *Panel) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 const indexHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipBridge</title><style>
-:root{--bg:#f2f2f7;--card:#ffffff;--field:#e5e5ea;--text:#000000;--muted:#8e8e93;--border:#e5e5ea;--accent:#007aff;--ok:#34c759;--warn:#ff9500;--danger:#ff3b30}
-@media(prefers-color-scheme:dark){:root{--bg:#000000;--card:#1c1c1e;--field:#2c2c2e;--text:#ffffff;--muted:#8e8e93;--border:#38383a}}
-*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;background:var(--bg);color:var(--text);padding:28px 20px;-webkit-font-smoothing:antialiased}
-.wrap{max-width:720px;margin:0 auto;display:grid;gap:18px}
-h1{margin:0 4px 2px;font-size:28px;font-weight:700;letter-spacing:-.02em}
-.card{background:var(--card);border-radius:16px;padding:16px 18px}
-.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:9px;background:var(--muted)}
+:root{
+  --bg:#f2f2f7;--card:#ffffff;--field:#e5e5ea;--seg:#e5e5ea;--seg-active:#ffffff;
+  --text:#1d1d1f;--muted:#8e8e93;--border:rgba(60,60,67,0.12);
+  --accent:#007aff;--ok:#34c759;--warn:#ff9500;--danger:#ff3b30;
+  --ease-out:cubic-bezier(0.23,1,0.32,1);
+}
+@media(prefers-color-scheme:dark){:root{
+  --bg:#000000;--card:#1c1c1e;--field:#2c2c2e;--seg:#2c2c2e;--seg-active:#3a3a3c;
+  --text:#f5f5f7;--muted:#8e8e93;--border:rgba(255,255,255,0.10);
+  --accent:#0a84ff;--ok:#30d158;--warn:#ff9f0a;--danger:#ff453a;
+}}
+*{box-sizing:border-box;-webkit-user-select:none;user-select:none}
+input,pre{-webkit-user-select:text;user-select:text}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;background:var(--bg);color:var(--text);padding:18px 20px 28px;-webkit-font-smoothing:antialiased;overflow-y:overlay}
+.wrap{max-width:680px;margin:0 auto;display:grid;gap:14px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 2px 4px}
+.status-wrap{display:flex;align-items:center;gap:10px;min-width:0}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--muted);transition:background-color 180ms ease}
 .dot.on{background:var(--ok)}.dot.paused{background:var(--warn)}
-button{border:none;background:var(--bg);color:var(--accent);padding:8px 14px;border-radius:10px;cursor:pointer;font-size:14px;font-weight:600;transition:transform 90ms ease-out,opacity 90ms ease-out}
-button:active{transform:scale(0.97);opacity:.75}
+.st-title{font-size:15px;font-weight:600;letter-spacing:-0.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.st-sub{font-size:12px;color:var(--muted);margin-top:1px}
+.actions{display:flex;align-items:center;gap:6px;flex:none}
+button{border:none;background:var(--card);color:var(--accent);padding:6px 12px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;transition:transform 120ms var(--ease-out),background-color 140ms ease,color 140ms ease,opacity 120ms ease}
+button:hover{background:var(--field)}
+button:active{transform:scale(0.97);opacity:0.8}
 button.primary{background:var(--accent);color:#fff}
+button.primary:hover{opacity:0.92;background:var(--accent)}
+button.ghost{background:transparent;color:var(--muted);padding:6px 8px;font-weight:500}
+button.ghost:hover{color:var(--text);background:var(--field)}
 button.danger{color:var(--danger)}
-.code{font-size:28px;font-weight:700;letter-spacing:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin:8px 0}
+button.copied{background:rgba(52,199,89,0.14);color:var(--ok)}
+.card{background:var(--card);border-radius:14px;padding:14px 16px}
+.pair-card{display:none;animation:enter 180ms var(--ease-out)}
+.pair-card.open{display:block}
+@keyframes enter{from{opacity:0;transform:scale(0.98)}to{opacity:1;transform:scale(1)}}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.code{font-size:26px;font-weight:700;letter-spacing:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin:6px 0}
 .muted{color:var(--muted);font-size:12px}
-.hist{display:grid;gap:0}.item{border-top:1px solid var(--border);padding:12px 2px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
-.item:first-child{border-top:none;padding-top:4px}
-.item pre{margin:0;white-space:pre-wrap;word-break:break-all;font-family:inherit;font-size:15px;line-height:1.45;max-height:110px;overflow:hidden}
-.item img{max-width:220px;max-height:120px;border-radius:10px}
-input.search{flex:1;min-width:200px;padding:9px 13px;border-radius:10px;border:none;background:var(--field);color:var(--text);font-size:15px;outline:none}
-.tabs{display:flex;gap:6px}.tabs button.active{background:var(--accent);color:#fff}
-</style></head><body><div class="wrap">
-<h1>ClipBridge</h1>
-<div class="card"><div class="row"><div><span id="dot" class="dot"></span><strong id="st">加载中…</strong><div class="muted" id="net"></div></div>
-<div class="row"><button id="btnPause" onclick="togglePause()">暂停同步</button><button class="primary" onclick="startPair()">开启配对 (120秒)</button></div></div><div id="devList" class="row" style="margin-top:10px;justify-content:flex-start;gap:8px"></div></div>
-<div id="pairCard" class="card" style="display:none"><div class="row"><div><strong>配对安卓设备</strong><div class="code" id="pCode">------</div><div class="muted" id="pHint"></div><div style="margin-top:10px"><button onclick="stopPair()">关闭配对窗口</button></div></div><img id="qr" width="180" height="180" style="border-radius:10px;background:#fff;padding:6px"></div></div>
-<div id="fileCard" class="card"><div class="row" style="margin-bottom:10px"><div><strong>文件互传（支持拖入文件发给手机）</strong><div class="muted" id="recvDir"></div></div><div class="row"><input id="sendFileInput" type="file" multiple style="display:none" onchange="sendSelectedFiles(this.files)"><button class="primary" onclick="document.getElementById('sendFileInput').click()">发送文件到手机</button><button onclick="openDir()">打开下载目录</button></div></div><div id="sendProgress" class="muted" style="margin-bottom:8px;display:none"></div><div id="files" class="hist"></div></div>
-<div class="card"><div class="row" style="margin-bottom:12px"><strong id="histTitle">剪贴板历史（无限制）</strong><button onclick="clearHist()">清空历史</button></div>
-<div class="row" style="margin-bottom:12px"><input id="q" class="search" placeholder="搜索历史剪贴板内容或来源设备…" oninput="onSearchInput()"><div class="tabs"><button id="t_all" class="active" onclick="setType('all')">全部</button><button id="t_text" onclick="setType('text')">文字</button><button id="t_image" onclick="setType('image')">图片</button></div></div>
-<div id="hist" class="hist"></div><div id="moreWrap" style="margin-top:12px;text-align:center;display:none"><button onclick="loadMore()">加载更多</button></div></div>
-</div><script>
-let curType='all',curLimit=50,searchTimer=null;
-function onSearchInput(){clearTimeout(searchTimer);searchTimer=setTimeout(()=>{curLimit=50;loadHistory();},180);}
+.dev-strip{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px}
+.dev-pill{font-size:12px;padding:4px 9px;border-radius:7px;background:var(--bg);color:var(--text);font-weight:500}
+.search-bar{display:flex;align-items:center;gap:10px}
+input.search{flex:1;min-width:0;padding:8px 12px;border-radius:10px;border:none;background:var(--field);color:var(--text);font-size:14px;outline:none;transition:box-shadow 140ms ease}
+input.search:focus{box-shadow:0 0 0 2px rgba(0,122,255,0.28)}
+.seg{display:inline-flex;background:var(--seg);padding:2px;border-radius:9px;gap:2px;flex:none}
+.seg button{background:transparent;color:var(--text);padding:5px 11px;border-radius:7px;font-size:12px;font-weight:500}
+.seg button:hover{background:transparent;opacity:0.8}
+.seg button.active{background:var(--seg-active);color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,0.08)}
+.sec-head{display:flex;align-items:center;justify-content:space-between;padding:0 4px 6px}
+.sec-title{font-size:12px;font-weight:600;color:var(--muted)}
+.list{display:grid;gap:0}
+.item{border-top:1px solid var(--border);padding:11px 2px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.item:first-child{border-top:none;padding-top:2px}
+.item:last-child{padding-bottom:2px}
+.item pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:14px;line-height:1.45;max-height:84px;overflow:hidden}
+.item img{max-width:200px;max-height:110px;border-radius:8px;display:block}
+.file-bar{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.drop-overlay{position:fixed;inset:0;background:rgba(0,122,255,0.12);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);display:none;align-items:center;justify-content:center;z-index:50;pointer-events:none}
+.drop-overlay.show{display:flex}
+.drop-box{background:var(--card);border:1.5px dashed var(--accent);border-radius:16px;padding:24px 36px;font-size:15px;font-weight:600;color:var(--accent)}
+.toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%) translateY(8px);background:var(--text);color:var(--bg);font-size:12px;font-weight:500;padding:7px 14px;border-radius:999px;opacity:0;pointer-events:none;transition:opacity 180ms var(--ease-out),transform 180ms var(--ease-out);z-index:60}
+.toast.show{opacity:0.94;transform:translateX(-50%) translateY(0)}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style></head><body>
+<div id="dropOverlay" class="drop-overlay"><div class="drop-box">松手即发送到在线手机与平板</div></div>
+<div id="toast" class="toast"></div>
+<input id="sendFileInput" type="file" multiple style="display:none" onchange="sendSelectedFiles(this.files)">
+
+<div class="wrap">
+  <div class="topbar">
+    <div class="status-wrap">
+      <span id="dot" class="dot"></span>
+      <div style="min-width:0">
+        <div id="st" class="st-title">正在连接…</div>
+        <div id="net" class="st-sub"></div>
+      </div>
+    </div>
+    <div class="actions">
+      <button onclick="document.getElementById('sendFileInput').click()">发文件</button>
+      <button id="btnPause" onclick="togglePause()">暂停</button>
+      <button class="primary" onclick="togglePair()">配对</button>
+    </div>
+  </div>
+
+  <div id="pairCard" class="card pair-card">
+    <div class="row">
+      <div>
+        <div style="font-size:15px;font-weight:600">配对安卓设备</div>
+        <div class="code" id="pCode">------</div>
+        <div class="muted" id="pHint"></div>
+        <div id="devList" class="dev-strip"></div>
+      </div>
+      <img id="qr" width="144" height="144" style="border-radius:10px;background:#fff;padding:6px">
+    </div>
+  </div>
+
+  <div>
+    <div class="sec-head">
+      <span class="sec-title">文件传输</span>
+      <button class="ghost" onclick="openDir()">打开下载目录</button>
+    </div>
+    <div class="card">
+      <div id="files" class="list"></div>
+    </div>
+  </div>
+
+  <div>
+    <div class="sec-head">
+      <span id="histTitle" class="sec-title">剪贴板历史</span>
+      <button class="ghost danger" onclick="clearHist()">清空</button>
+    </div>
+    <div class="search-bar" style="margin-bottom:10px">
+      <input id="q" class="search" placeholder="搜索剪贴板（Ctrl+K）" oninput="onSearchInput()">
+      <div class="seg">
+        <button id="t_all" class="active" onclick="setType('all')">全部</button>
+        <button id="t_text" onclick="setType('text')">文字</button>
+        <button id="t_image" onclick="setType('image')">图片</button>
+      </div>
+    </div>
+    <div class="card">
+      <div id="hist" class="list"></div>
+      <div id="moreWrap" style="margin-top:10px;text-align:center;display:none">
+        <button class="ghost" onclick="loadMore()">加载更多</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let curType='all',curLimit=50,searchTimer=null,pairingOpen=false,toastTimer=null,dragDepth=0;
+function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),2200);}
+function onSearchInput(){clearTimeout(searchTimer);searchTimer=setTimeout(()=>{curLimit=50;loadHistory();},150);}
 function setType(t){curType=t;curLimit=50;['all','text','image'].forEach(k=>document.getElementById('t_'+k).classList.toggle('active',k===t));loadHistory();}
 function loadMore(){curLimit+=50;loadHistory();}
 function fmtSize(n){if(n>=1073741824)return(n/1073741824).toFixed(2)+' GB';if(n>=1048576)return(n/1048576).toFixed(2)+' MB';if(n>=1024)return(n/1024).toFixed(1)+' KB';return n+' B';}
+function esc(s){return(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
 async function loadHistory(){
   const q=document.getElementById('q').value.trim();
-  const data=await (await fetch('/api/history?q='+encodeURIComponent(q)+'&type='+encodeURIComponent(curType)+'&limit='+curLimit)).json();
+  const data=await(await fetch('/api/history?q='+encodeURIComponent(q)+'&type='+encodeURIComponent(curType)+'&limit='+curLimit)).json();
   const list=data.items||[];
-  document.getElementById('histTitle').textContent='剪贴板历史 · 共 '+data.all_count+' 条'+(q?'（匹配 '+data.total+' 条）':'（无限制）');
+  document.getElementById('histTitle').textContent='剪贴板历史 · '+data.all_count+(q?'（匹配 '+data.total+'）':'');
   const h=document.getElementById('hist');
-  if(!list.length){h.innerHTML='<div class="muted">'+(q?'未找到匹配的历史记录。':'暂无同步记录，复制任意文字或截图即可自动同步。')+'</div>';document.getElementById('moreWrap').style.display='none';return;}
-  h.innerHTML=list.map(it=>'<div class="item"><div style="flex:1;min-width:0">'+(it.has_image?'<img src="/api/history/image?id='+encodeURIComponent(it.id)+'">':'<pre>'+esc(it.text)+'</pre>')+'<div class="muted" style="margin-top:6px">'+new Date(it.timestamp*1000).toLocaleString()+' · '+esc(it.origin)+'</div></div><button data-copy-id="'+esc(it.id)+'">重新复制</button></div>').join('');
+  if(!list.length){h.innerHTML='<div class="muted">'+(q?'未找到匹配记录':'暂无记录，复制文字或截图自动同步')+'</div>';document.getElementById('moreWrap').style.display='none';return;}
+  h.innerHTML=list.map(it=>'<div class="item"><div style="flex:1;min-width:0">'+(it.has_image?'<img src="/api/history/image?id='+encodeURIComponent(it.id)+'">':'<pre>'+esc(it.text)+'</pre>')+'<div class="muted" style="margin-top:4px">'+new Date(it.timestamp*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' · '+esc(it.origin)+'</div></div><button data-copy-id="'+esc(it.id)+'">复制</button></div>').join('');
   document.getElementById('moreWrap').style.display=(data.total>list.length)?'block':'none';
 }
+
 async function loadFiles(){
-  const data=await (await fetch('/api/files')).json();
-  document.getElementById('recvDir').textContent='保存位置: '+(data.receive_dir||'下载目录');
+  const data=await(await fetch('/api/files')).json();
   const list=data.files||[];
   const el=document.getElementById('files');
-  if(!list.length){el.innerHTML='<div class="muted">在手机任意 App 点「分享 → 发送到电脑 (ClipBridge)」即可秒传到这里。</div>';return;}
-  el.innerHTML=list.slice(0,10).map(f=>'<div class="item"><div style="flex:1;min-width:0"><strong>'+esc(f.name)+'</strong><div class="muted" style="margin-top:4px">'+fmtSize(f.size)+' · 来自 '+esc(f.from_device)+' · '+new Date(f.timestamp*1000).toLocaleString()+'</div></div><button data-open-file="'+esc(f.id)+'">定位文件</button></div>').join('');
+  if(!list.length){el.innerHTML='<div class="muted">将电脑文件拖入此窗口即可发给手机；手机分享的文件自动存入下载目录</div>';return;}
+  el.innerHTML=list.slice(0,4).map(f=>'<div class="item"><div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(f.name)+'</div><div class="muted" style="margin-top:2px">'+fmtSize(f.size)+' · '+esc(f.from_device)+'</div></div><button data-open-file="'+esc(f.id)+'">定位</button></div>').join('');
 }
+
 async function refresh(){
-  const s=await (await fetch('/api/status')).json();
+  const s=await(await fetch('/api/status')).json();
   const dot=document.getElementById('dot'),st=document.getElementById('st'),net=document.getElementById('net');
   if(s.paused){dot.className='dot paused';st.textContent='同步已暂停';}
-  else if(s.connected_peers&&s.connected_peers.length){dot.className='dot on';st.textContent='已连接: '+s.connected_peers.join(', ');}
-  else{dot.className='dot';st.textContent='等待安卓设备连入 WiFi 自动连接…';}
-  net.textContent='本机局域网地址: '+s.lan_ip+':'+s.ws_port+' · 已配对设备: '+(s.paired_devices.length?s.paired_devices.join(', '):'无');
-  const dl=document.getElementById('devList');
-  const pl=s.paired_list||[];
-  dl.innerHTML=pl.map(d=>'<button data-revoke-id="'+esc(d.id)+'" title="撤销并立即断开">撤销 '+esc(d.name)+' ✕</button>').join('');
-  document.getElementById('btnPause').textContent=s.paused?'恢复同步':'暂停同步';
+  else if(s.connected_peers&&s.connected_peers.length){dot.className='dot on';st.textContent='已连接 · '+s.connected_peers.join('、');}
+  else{dot.className='dot';st.textContent='等待安卓设备连入 WiFi';}
+  net.textContent=s.lan_ip+':'+s.ws_port+(s.paired_devices.length?' · 已绑 '+s.paired_devices.length+' 台设备':'');
+  document.getElementById('btnPause').textContent=s.paused?'恢复':'暂停';
+  pairingOpen=!!s.pairing_active;
   const pc=document.getElementById('pairCard');
-  if(s.pairing_active){pc.style.display='block';document.getElementById('pCode').textContent=s.pair_code;document.getElementById('pHint').textContent='在手机 ClipBridge 点「自动搜索正在配对的电脑」· 核对安全指纹: '+s.cert_fp_short+' · 剩余 '+s.pair_expires_in+' 秒';document.getElementById('qr').src='/api/pair/qr?ts='+Math.floor(Date.now()/5000);}
-  else{pc.style.display='none';}
+  pc.classList.toggle('open',pairingOpen);
+  if(pairingOpen){
+    document.getElementById('pCode').textContent=s.pair_code;
+    document.getElementById('pHint').textContent='指纹 '+s.cert_fp_short+' · 剩余 '+s.pair_expires_in+' 秒';
+    document.getElementById('qr').src='/api/pair/qr?ts='+Math.floor(Date.now()/5000);
+    const pl=s.paired_list||[];
+    document.getElementById('devList').innerHTML=pl.map(d=>'<button class="dev-pill" data-revoke-id="'+esc(d.id)+'">解除 '+esc(d.name)+'</button>').join('');
+  }
   await Promise.all([loadHistory(),loadFiles()]);
 }
+
 document.addEventListener('click',e=>{
-  const b=e.target.closest('button[data-copy-id]');if(b){reCopy(b.getAttribute('data-copy-id'));return;}
+  const b=e.target.closest('button[data-copy-id]');if(b){reCopy(b.getAttribute('data-copy-id'),b);return;}
   const f=e.target.closest('button[data-open-file]');if(f){openFile(f.getAttribute('data-open-file'));return;}
   const r=e.target.closest('button[data-revoke-id]');if(r){revokeDev(r.getAttribute('data-revoke-id'));}
 });
-function esc(s){return (s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-async function startPair(){await fetch('/api/pair/start',{method:'POST'});refresh();}
-async function stopPair(){await fetch('/api/pair/stop',{method:'POST'});refresh();}
+document.addEventListener('keydown',e=>{
+  if((e.ctrlKey&&e.key.toLowerCase()==='k')||(e.key==='/'&&document.activeElement.tagName!=='INPUT')){
+    e.preventDefault();document.getElementById('q').focus();
+  }
+});
+
+async function togglePair(){
+  await fetch(pairingOpen?'/api/pair/stop':'/api/pair/start',{method:'POST'});
+  refresh();
+}
 async function togglePause(){await fetch('/api/pause',{method:'POST'});refresh();}
-async function reCopy(id){await fetch('/api/history/copy?id='+encodeURIComponent(id),{method:'POST'});}
+async function reCopy(id,btn){
+  await fetch('/api/history/copy?id='+encodeURIComponent(id),{method:'POST'});
+  if(btn){btn.textContent='已复制';btn.classList.add('copied');setTimeout(()=>{btn.textContent='复制';btn.classList.remove('copied');},1100);}
+}
 async function openFile(id){await fetch('/api/files/open?id='+encodeURIComponent(id),{method:'POST'});}
 async function openDir(){await fetch('/api/files/open?dir=1',{method:'POST'});}
-async function revokeDev(id){if(confirm('确定撤销该设备并立即断开连接？')){await fetch('/api/devices/revoke?id='+encodeURIComponent(id),{method:'POST'});refresh();}}
-async function clearHist(){await fetch('/api/history/clear',{method:'POST'});refresh();}
+async function revokeDev(id){if(confirm('解除该设备并立即断开连接？')){await fetch('/api/devices/revoke?id='+encodeURIComponent(id),{method:'POST'});refresh();}}
+async function clearHist(){if(confirm('清空本机全部剪贴板历史？')){await fetch('/api/history/clear',{method:'POST'});refresh();}}
+
 async function sendSelectedFiles(fileList){
   if(!fileList||!fileList.length)return;
-  const sp=document.getElementById('sendProgress');
-  sp.style.display='block';
   for(let i=0;i<fileList.length;i++){
     const f=fileList[i];
-    sp.textContent='正在发送 ('+(i+1)+'/'+fileList.length+'): '+f.name+' ('+fmtSize(f.size)+')…';
+    showToast('正在发送 ('+(i+1)+'/'+fileList.length+') '+f.name);
     const resp=await fetch('/api/files/send?name='+encodeURIComponent(f.name),{method:'POST',headers:{'X-File-Name':encodeURIComponent(f.name)},body:f});
-    if(!resp.ok){const msg=await resp.text();sp.textContent='发送失败: '+msg;return;}
+    if(!resp.ok){showToast('发送失败：'+(await resp.text()));return;}
   }
-  sp.textContent='已推送 '+fileList.length+' 个文件到在线手机/平板的 Downloads/ClipBridge/';
+  showToast('已发送 '+fileList.length+' 个文件到手机 Downloads/ClipBridge');
   document.getElementById('sendFileInput').value='';
-  setTimeout(()=>{sp.style.display='none';},4000);
 }
-const fc=document.getElementById('fileCard');
-fc.addEventListener('dragover',e=>{e.preventDefault();fc.style.outline='2px dashed var(--accent)';});
-fc.addEventListener('dragleave',()=>{fc.style.outline='none';});
-fc.addEventListener('drop',e=>{e.preventDefault();fc.style.outline='none';if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length){sendSelectedFiles(e.dataTransfer.files);}});
+
+window.addEventListener('dragenter',e=>{e.preventDefault();dragDepth++;document.getElementById('dropOverlay').classList.add('show');});
+window.addEventListener('dragover',e=>{e.preventDefault();});
+window.addEventListener('dragleave',()=>{dragDepth=Math.max(0,dragDepth-1);if(dragDepth===0)document.getElementById('dropOverlay').classList.remove('show');});
+window.addEventListener('drop',e=>{e.preventDefault();dragDepth=0;document.getElementById('dropOverlay').classList.remove('show');if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length){sendSelectedFiles(e.dataTransfer.files);}});
+
 refresh();setInterval(refresh,3000);
 </script></body></html>`

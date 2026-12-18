@@ -32,7 +32,14 @@ func main() {
 	configDir := flag.String("config-dir", "", "config directory")
 	headless := flag.Bool("headless", false, "run without system tray")
 	pairOnce := flag.Bool("pair-once", false, "open a single 120s pairing window on startup (headless test helper)")
+	uiWindow := flag.String("ui-window", "", "internal standalone WebView2 UI window url")
 	flag.Parse()
+
+	// 独立 UI 子进程模式：仅负责显示 WebView2 窗口，关窗即退出，确保主后台进程常驻内存 < 1-2MB。
+	if *uiWindow != "" {
+		webui.RunStandaloneWindow(*uiWindow)
+		return
+	}
 
 	// 收紧 Go 堆内存策略，降低常驻后台占用（不影响同步延迟与搜索性能）。
 	debug.SetGCPercent(20)
