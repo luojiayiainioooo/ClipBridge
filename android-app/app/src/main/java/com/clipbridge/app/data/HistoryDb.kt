@@ -23,7 +23,8 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(
                 image_path TEXT,
                 width INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
-                ts INTEGER NOT NULL
+                ts INTEGER NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -31,7 +32,11 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onCreate(db)
+        if (oldVersion < 2) {
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_NAME ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            }
+        }
     }
 
     fun insertIfNotLatestHash(item: HistoryItem): Boolean {
@@ -51,6 +56,7 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(
             put("width", item.width)
             put("height", item.height)
             put("ts", item.timestamp)
+            put("pinned", if (item.pinned) 1 else 0)
         }
         db.insertWithOnConflict(TABLE_NAME, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         return true
@@ -62,7 +68,7 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(
         val trimmed = query.trim()
         val cursor = if (trimmed.isEmpty()) {
             db.rawQuery(
-                "SELECT id, type, hash, origin, text, image_path, width, height, ts FROM $TABLE_NAME ORDER BY ts DESC, rowid DESC LIMIT ?",
+                "SELECT id, type, hash, origin, text, image_path, width, height, ts, pinned FROM $TABLE_NAME ORDER BY pinned DESC, ts DESC, rowid DESC LIMIT ?",
                 arrayOf(safeLimit.toString())
             )
         } else {
@@ -72,7 +78,7 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(
                 .replace("_", "\\_")
             val pattern = "%$escaped%"
             db.rawQuery(
-                "SELECT id, type, hash, origin, text, image_path, width, height, ts FROM $TABLE_NAME WHERE (text LIKE ? ESCAPE '\\' OR origin LIKE ? ESCAPE '\\') ORDER BY ts DESC, rowid DESC LIMIT ?",
+                "SELECT id, type, hash, origin, text, image_path, width, height, ts, pinned FROM $TABLE_NAME WHERE (text LIKE ? ESCAPE '\\' OR origin LIKE ? ESCAPE '\\') ORDER BY pinned DESC, ts DESC, rowid DESC LIMIT ?",
                 arrayOf(pattern, pattern, safeLimit.toString())
             )
         }
@@ -89,7 +95,8 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(
                         imagePath = if (c.isNull(5)) null else c.getString(5),
                         width = c.getInt(6),
                         height = c.getInt(7),
-                        timestamp = c.getLong(8)
+                        timestamp = c.getLong(8),
+                        pinned = c.getInt(9) != 0
                     )
                 )
             }
@@ -104,6 +111,13 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun togglePin(id: String) {
+        writableDatabase.execSQL(
+            "UPDATE $TABLE_NAME SET pinned = CASE WHEN pinned = 0 THEN 1 ELSE 0 END WHERE id = ?",
+            arrayOf(id)
+        )
+    }
+
     fun deleteById(id: String) {
         writableDatabase.delete(TABLE_NAME, "id = ?", arrayOf(id))
     }
@@ -114,7 +128,7 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "clipbridge_history.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE_NAME = "clip_history"
     }
 }

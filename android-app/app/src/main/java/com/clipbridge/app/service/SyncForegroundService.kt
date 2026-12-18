@@ -25,6 +25,7 @@ import com.clipbridge.app.data.CryptoUtil
 import com.clipbridge.app.data.EchoGuard
 import com.clipbridge.app.data.HistoryItem
 import com.clipbridge.app.data.HistoryStore
+import com.clipbridge.app.net.FileDownloader
 import com.clipbridge.app.net.FileUploader
 import com.clipbridge.app.net.LanDiscoverer
 import com.clipbridge.app.net.PendingUpload
@@ -44,7 +45,9 @@ data class ServiceStatus(
     val pcIp: String = "",
     val shizukuActive: Boolean = false,
     val paused: Boolean = false,
-    val sleeping: Boolean = false
+    val sleeping: Boolean = false,
+    val wifiAvailable: Boolean = false,
+    val authRejected: Boolean = false
 )
 
 class SyncForegroundService : Service() {
@@ -353,6 +356,11 @@ class SyncForegroundService : Service() {
                     )
                 }
             },
+            onFileOffer = { transferId, fileName, _, sha256, origin ->
+                scope.launch {
+                    handleIncomingFileOffer(ip, port, certFp, deviceId, sharedKey, transferId, fileName, sha256, origin)
+                }
+            },
             onClosed = {
                 if (!result.isCompleted) result.complete(false)
                 publishStatus(SyncWebSocketClient.State.DISCONNECTED)
@@ -405,7 +413,9 @@ class SyncForegroundService : Service() {
             pcIp = currentIp.ifEmpty { if (prefs.lastPcIp.isNotEmpty()) "${prefs.lastPcIp}:${prefs.lastPcPort}" else "" },
             shizukuActive = monitor.isShizukuAvailable(),
             paused = prefs.paused,
-            sleeping = sleeping
+            sleeping = sleeping,
+            wifiAvailable = wifiAvailable,
+            authRejected = (st == SyncWebSocketClient.State.DISCONNECTED && (wsClient.lastFailureCode == 401 || wsClient.lastFailureCode == 403))
         )
         _status.value = statusObj
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -434,11 +444,12 @@ class SyncForegroundService : Service() {
 
     private fun buildNotification(st: ServiceStatus): Notification {
         val text = when {
-            st.sleeping -> "已休眠 · 离家省电中（连入 WiFi 自动唤醒）"
+            st.sleeping || !st.wifiAvailable -> "已休眠 · 离家省电中（连入 WiFi 自动唤醒）"
             st.paused -> "同步已暂停"
             st.state == SyncWebSocketClient.State.CONNECTED -> "已连接 · ${st.pcName} (${st.pcIp})"
             st.state == SyncWebSocketClient.State.CONNECTING -> "正在自动连接电脑…"
-            else -> "等待连入 WiFi 自动连接…"
+            st.authRejected -> "配对已失效，请重新配对"
+            else -> "已连 WiFi · 未找到电脑"
         }
         val openIntent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -462,6 +473,85 @@ class SyncForegroundService : Service() {
     private fun actionPendingIntent(action: String): PendingIntent {
         val intent = Intent(this, SyncForegroundService::class.java).setAction(action)
         return PendingIntent.getService(this, action.hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    private suspend fun handleIncomingFileOffer(
+        ip: String,
+        port: Int,
+        certFp: String,
+        deviceId: String,
+        sharedKey: String,
+        transferId: String,
+        fileName: String,
+        sha256: String,
+        origin: String
+    ) {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                TRANSFER_CHANNEL_ID,
+                "ClipBridge 文件传输",
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+            nm.createNotificationChannel(ch)
+        }
+        val notifId = transferNotifCounter.incrementAndGet()
+        val pcLabel = origin.ifEmpty { prefs.pcName.ifEmpty { "电脑" } }
+        nm.notify(
+            notifId,
+            NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("正在接收来自 $pcLabel 的文件")
+                .setContentText(fileName)
+                .setProgress(100, 0, true)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .build()
+        )
+        val res = FileDownloader.downloadToDownloads(
+            context = this,
+            ip = ip,
+            port = port,
+            certFp = certFp,
+            deviceId = deviceId,
+            sharedKey = sharedKey,
+            transferId = transferId,
+            rawFileName = fileName,
+            expectedSha256 = sha256
+        ) { done, total ->
+            val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+            nm.notify(
+                notifId,
+                NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentTitle("正在接收来自 $pcLabel 的文件")
+                    .setContentText("$fileName · $pct%")
+                    .setProgress(100, pct, total <= 0)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .build()
+            )
+        }
+        val openIntent = if (res.ok && res.savedUri != null) {
+            val view = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(res.savedUri, "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            PendingIntent.getActivity(
+                this, notifId, view,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else null
+        nm.notify(
+            notifId,
+            NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
+                .setSmallIcon(if (res.ok) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_notify_error)
+                .setContentTitle(if (res.ok) "已接收文件 · Downloads/ClipBridge" else "接收文件失败")
+                .setContentText(if (res.ok) res.fileName else "${res.fileName} (${res.error})")
+                .apply { if (openIntent != null) setContentIntent(openIntent) }
+                .setAutoCancel(true)
+                .build()
+        )
     }
 
     private suspend fun processUploadBatch(batch: List<PendingUpload>) {

@@ -102,6 +102,7 @@ func (p *Panel) Start(ctx context.Context) (string, error) {
 	mux.HandleFunc("/api/history/clear", p.withSecurity(p.handleHistoryClear))
 	mux.HandleFunc("/api/files", p.withSecurity(p.handleFiles))
 	mux.HandleFunc("/api/files/open", p.withSecurity(p.handleFileOpen))
+	mux.HandleFunc("/api/files/send", p.withSecurity(p.handleFileSend))
 	mux.HandleFunc("/api/devices/revoke", p.withSecurity(p.handleDeviceRevoke))
 
 	p.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
@@ -378,6 +379,27 @@ func (p *Panel) handleFileOpen(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true})
 }
 
+func (p *Panel) handleFileSend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	name := strings.TrimSpace(r.Header.Get("X-File-Name"))
+	if name == "" {
+		name = strings.TrimSpace(r.URL.Query().Get("name"))
+	}
+	if name == "" {
+		name = "file.bin"
+	}
+	targetID := strings.TrimSpace(r.URL.Query().Get("device_id"))
+	id, sent, err := p.srv.OfferFileToDevices(name, r.Body, targetID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "id": id, "sent_to": sent})
+}
+
 func (p *Panel) handleHistoryImage(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	it, ok := p.hist.Get(id)
@@ -451,8 +473,8 @@ input.search{flex:1;min-width:200px;padding:9px 13px;border-radius:10px;border:n
 <h1>ClipBridge</h1>
 <div class="card"><div class="row"><div><span id="dot" class="dot"></span><strong id="st">加载中…</strong><div class="muted" id="net"></div></div>
 <div class="row"><button id="btnPause" onclick="togglePause()">暂停同步</button><button class="primary" onclick="startPair()">开启配对 (120秒)</button></div></div><div id="devList" class="row" style="margin-top:10px;justify-content:flex-start;gap:8px"></div></div>
-<div id="pairCard" class="card" style="display:none"><div class="row"><div><strong>配对红米手机</strong><div class="code" id="pCode">------</div><div class="muted" id="pHint"></div><div style="margin-top:10px"><button onclick="stopPair()">关闭配对窗口</button></div></div><img id="qr" width="180" height="180" style="border-radius:10px;background:#fff;padding:6px"></div></div>
-<div class="card"><div class="row" style="margin-bottom:10px"><div><strong>最近接收的文件</strong><div class="muted" id="recvDir"></div></div><button onclick="openDir()">打开下载目录</button></div><div id="files" class="hist"></div></div>
+<div id="pairCard" class="card" style="display:none"><div class="row"><div><strong>配对安卓设备</strong><div class="code" id="pCode">------</div><div class="muted" id="pHint"></div><div style="margin-top:10px"><button onclick="stopPair()">关闭配对窗口</button></div></div><img id="qr" width="180" height="180" style="border-radius:10px;background:#fff;padding:6px"></div></div>
+<div id="fileCard" class="card"><div class="row" style="margin-bottom:10px"><div><strong>文件互传（支持拖入文件发给手机）</strong><div class="muted" id="recvDir"></div></div><div class="row"><input id="sendFileInput" type="file" multiple style="display:none" onchange="sendSelectedFiles(this.files)"><button class="primary" onclick="document.getElementById('sendFileInput').click()">发送文件到手机</button><button onclick="openDir()">打开下载目录</button></div></div><div id="sendProgress" class="muted" style="margin-bottom:8px;display:none"></div><div id="files" class="hist"></div></div>
 <div class="card"><div class="row" style="margin-bottom:12px"><strong id="histTitle">剪贴板历史（无限制）</strong><button onclick="clearHist()">清空历史</button></div>
 <div class="row" style="margin-bottom:12px"><input id="q" class="search" placeholder="搜索历史剪贴板内容或来源设备…" oninput="onSearchInput()"><div class="tabs"><button id="t_all" class="active" onclick="setType('all')">全部</button><button id="t_text" onclick="setType('text')">文字</button><button id="t_image" onclick="setType('image')">图片</button></div></div>
 <div id="hist" class="hist"></div><div id="moreWrap" style="margin-top:12px;text-align:center;display:none"><button onclick="loadMore()">加载更多</button></div></div>
@@ -485,14 +507,14 @@ async function refresh(){
   const dot=document.getElementById('dot'),st=document.getElementById('st'),net=document.getElementById('net');
   if(s.paused){dot.className='dot paused';st.textContent='同步已暂停';}
   else if(s.connected_peers&&s.connected_peers.length){dot.className='dot on';st.textContent='已连接: '+s.connected_peers.join(', ');}
-  else{dot.className='dot';st.textContent='等待红米连入 WiFi 自动连接…';}
+  else{dot.className='dot';st.textContent='等待安卓设备连入 WiFi 自动连接…';}
   net.textContent='本机局域网地址: '+s.lan_ip+':'+s.ws_port+' · 已配对设备: '+(s.paired_devices.length?s.paired_devices.join(', '):'无');
   const dl=document.getElementById('devList');
   const pl=s.paired_list||[];
   dl.innerHTML=pl.map(d=>'<button data-revoke-id="'+esc(d.id)+'" title="撤销并立即断开">撤销 '+esc(d.name)+' ✕</button>').join('');
   document.getElementById('btnPause').textContent=s.paused?'恢复同步':'暂停同步';
   const pc=document.getElementById('pairCard');
-  if(s.pairing_active){pc.style.display='block';document.getElementById('pCode').textContent=s.pair_code;document.getElementById('pHint').textContent='在红米 ClipBridge 点「自动搜索电脑」· 核对安全指纹: '+s.cert_fp_short+' · 剩余 '+s.pair_expires_in+' 秒';document.getElementById('qr').src='/api/pair/qr?ts='+Math.floor(Date.now()/5000);}
+  if(s.pairing_active){pc.style.display='block';document.getElementById('pCode').textContent=s.pair_code;document.getElementById('pHint').textContent='在手机 ClipBridge 点「自动搜索正在配对的电脑」· 核对安全指纹: '+s.cert_fp_short+' · 剩余 '+s.pair_expires_in+' 秒';document.getElementById('qr').src='/api/pair/qr?ts='+Math.floor(Date.now()/5000);}
   else{pc.style.display='none';}
   await Promise.all([loadHistory(),loadFiles()]);
 }
@@ -510,5 +532,23 @@ async function openFile(id){await fetch('/api/files/open?id='+encodeURIComponent
 async function openDir(){await fetch('/api/files/open?dir=1',{method:'POST'});}
 async function revokeDev(id){if(confirm('确定撤销该设备并立即断开连接？')){await fetch('/api/devices/revoke?id='+encodeURIComponent(id),{method:'POST'});refresh();}}
 async function clearHist(){await fetch('/api/history/clear',{method:'POST'});refresh();}
+async function sendSelectedFiles(fileList){
+  if(!fileList||!fileList.length)return;
+  const sp=document.getElementById('sendProgress');
+  sp.style.display='block';
+  for(let i=0;i<fileList.length;i++){
+    const f=fileList[i];
+    sp.textContent='正在发送 ('+(i+1)+'/'+fileList.length+'): '+f.name+' ('+fmtSize(f.size)+')…';
+    const resp=await fetch('/api/files/send?name='+encodeURIComponent(f.name),{method:'POST',headers:{'X-File-Name':encodeURIComponent(f.name)},body:f});
+    if(!resp.ok){const msg=await resp.text();sp.textContent='发送失败: '+msg;return;}
+  }
+  sp.textContent='已推送 '+fileList.length+' 个文件到在线手机/平板的 Downloads/ClipBridge/';
+  document.getElementById('sendFileInput').value='';
+  setTimeout(()=>{sp.style.display='none';},4000);
+}
+const fc=document.getElementById('fileCard');
+fc.addEventListener('dragover',e=>{e.preventDefault();fc.style.outline='2px dashed var(--accent)';});
+fc.addEventListener('dragleave',()=>{fc.style.outline='none';});
+fc.addEventListener('drop',e=>{e.preventDefault();fc.style.outline='none';if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length){sendSelectedFiles(e.dataTransfer.files);}});
 refresh();setInterval(refresh,3000);
 </script></body></html>`

@@ -43,6 +43,7 @@ type WSMessage struct {
 	DataB64 string `json:"data_b64,omitempty"`
 	Width   int    `json:"width,omitempty"`
 	Height  int    `json:"height,omitempty"`
+	Size    int64  `json:"size,omitempty"`
 	TS      int64  `json:"ts,omitempty"`
 }
 
@@ -82,9 +83,11 @@ type Server struct {
 	OnFileReceived func(rec history.FileRecord)
 	OnStatusChange func(connectedCount int, peerName string)
 
-	mu         sync.Mutex
-	fileMu     sync.Mutex
-	uploadSem  chan struct{}
+	mu             sync.Mutex
+	fileMu         sync.Mutex
+	outboundMu     sync.Mutex
+	outboundOffers map[string]*outboundOffer
+	uploadSem      chan struct{}
 	pendingWS  int
 	clients    map[*wsClient]struct{}
 	httpServer *http.Server
@@ -110,6 +113,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/pair", s.handlePair)
 	mux.HandleFunc("/api/file/upload", s.handleFileUpload)
+	mux.HandleFunc("/api/file/download", s.handleFileDownload)
 	mux.HandleFunc("/ws", s.handleWS)
 	return mux
 }
@@ -158,6 +162,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 func (s *Server) Stop() error {
 	s.stopOnce.Do(func() {
+		s.cleanupOutboundOffers()
 		close(s.stopCh)
 	})
 

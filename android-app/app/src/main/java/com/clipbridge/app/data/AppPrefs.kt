@@ -214,7 +214,8 @@ data class HistoryItem(
     val imagePath: String? = null,
     val width: Int = 0,
     val height: Int = 0,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val pinned: Boolean = false
 )
 
 object HistoryStore {
@@ -263,6 +264,16 @@ object HistoryStore {
                 reloadLocked()
             } else {
                 _history.value = filterMemoryLocked()
+            }
+        }
+    }
+
+    fun togglePin(id: String) {
+        synchronized(lock) {
+            val database = db
+            if (database != null) {
+                database.togglePin(id)
+                reloadLocked()
             }
         }
     }

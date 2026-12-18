@@ -161,6 +161,10 @@ class SyncWebSocketClient {
     @Volatile
     private var pinnedClient: OkHttpClient? = null
 
+    @Volatile
+    var lastFailureCode: Int = 0
+        private set
+
     fun connect(
         ip: String,
         port: Int,
@@ -169,6 +173,7 @@ class SyncWebSocketClient {
         sharedKey: String,
         onText: (id: String, hash: String, origin: String, text: String) -> Unit,
         onImage: (id: String, hash: String, origin: String, png: ByteArray, w: Int, h: Int) -> Unit,
+        onFileOffer: (id: String, name: String, size: Long, sha256: String, origin: String) -> Unit = { _, _, _, _, _ -> },
         onClosed: (reason: String) -> Unit
     ) {
         val closedCallback = onClosed
@@ -183,6 +188,7 @@ class SyncWebSocketClient {
         releaseClient(oldClient)
 
         _state.value = State.CONNECTING
+        lastFailureCode = 0
 
         val ts = System.currentTimeMillis() / 1000
         val nonce = CryptoUtil.randomNonceHex(8)
@@ -267,6 +273,17 @@ class SyncWebSocketClient {
 
                         "pong" -> Unit
 
+                        "file_offer" -> {
+                            val id = obj.optString("id")
+                            val name = obj.optString("text")
+                            val sha = obj.optString("hash")
+                            val size = obj.optLong("size", 0L)
+                            val origin = obj.optString("origin")
+                            if (id.isNotEmpty() && name.isNotEmpty()) {
+                                onFileOffer(id, name, size, sha, origin)
+                            }
+                        }
+
                         else -> {
                             // Ignore unknown message types.
                         }
@@ -291,6 +308,7 @@ class SyncWebSocketClient {
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (webSocket !== this@SyncWebSocketClient.webSocket) return
+                lastFailureCode = response?.code ?: 0
                 this@SyncWebSocketClient.webSocket = null
                 pingJob?.cancel()
                 pingJob = null

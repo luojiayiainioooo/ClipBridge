@@ -7,6 +7,7 @@ import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
@@ -36,13 +37,16 @@ import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import com.clipbridge.app.BuildConfig
 import com.clipbridge.app.clip.ClipboardWriter
 import com.clipbridge.app.data.AppPrefs
 import com.clipbridge.app.data.CryptoUtil
 import com.clipbridge.app.data.EchoGuard
 import com.clipbridge.app.data.HistoryItem
 import com.clipbridge.app.data.HistoryStore
+import com.clipbridge.app.net.FileUploader
 import com.clipbridge.app.net.LanDiscoverer
+import com.clipbridge.app.net.PendingUpload
 import com.clipbridge.app.net.SyncWebSocketClient
 import com.clipbridge.app.net.pairWithPC
 import com.clipbridge.app.service.ServiceStatus
@@ -51,8 +55,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import rikka.shizuku.Shizuku
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -61,17 +68,49 @@ class MainActivity : Activity() {
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private var isDarkMode: Boolean = false
+    private var COLOR_BG = Color.parseColor("#F2F2F7")
+    private var COLOR_SURFACE = Color.parseColor("#FFFFFF")
+    private var COLOR_FIELD = Color.parseColor("#E5E5EA")
+    private var COLOR_SEPARATOR = Color.parseColor("#E5E5EA")
+    private var COLOR_TEXT_PRIMARY = Color.parseColor("#000000")
+    private var COLOR_TEXT_SECONDARY = Color.parseColor("#8E8E93")
+    private var COLOR_BLUE = Color.parseColor("#007AFF")
+    private var COLOR_GREEN = Color.parseColor("#34C759")
+    private var COLOR_ORANGE = Color.parseColor("#FF9500")
+    private var COLOR_RED = Color.parseColor("#FF3B30")
+
     private companion object {
-        val COLOR_BG = Color.parseColor("#F2F2F7")
-        val COLOR_SURFACE = Color.parseColor("#FFFFFF")
-        val COLOR_FIELD = Color.parseColor("#E5E5EA")
-        val COLOR_SEPARATOR = Color.parseColor("#E5E5EA")
-        val COLOR_TEXT_PRIMARY = Color.parseColor("#000000")
-        val COLOR_TEXT_SECONDARY = Color.parseColor("#8E8E93")
-        val COLOR_BLUE = Color.parseColor("#007AFF")
-        val COLOR_GREEN = Color.parseColor("#34C759")
-        val COLOR_ORANGE = Color.parseColor("#FF9500")
-        val COLOR_RED = Color.parseColor("#FF3B30")
+        const val REQ_PICK_FILES = 3001
+        const val GITHUB_RELEASES_API = "https://api.github.com/repos/luojiayiainioooo/ClipBridge/releases/latest"
+        const val GITHUB_RELEASES_WEB = "https://github.com/luojiayiainioooo/ClipBridge/releases"
+    }
+
+    private fun applyPalette() {
+        isDarkMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        if (isDarkMode) {
+            COLOR_BG = Color.parseColor("#000000")
+            COLOR_SURFACE = Color.parseColor("#1C1C1E")
+            COLOR_FIELD = Color.parseColor("#2C2C2E")
+            COLOR_SEPARATOR = Color.parseColor("#38383A")
+            COLOR_TEXT_PRIMARY = Color.parseColor("#FFFFFF")
+            COLOR_TEXT_SECONDARY = Color.parseColor("#8E8E93")
+            COLOR_BLUE = Color.parseColor("#0A84FF")
+            COLOR_GREEN = Color.parseColor("#30D158")
+            COLOR_ORANGE = Color.parseColor("#FF9F0A")
+            COLOR_RED = Color.parseColor("#FF453A")
+        } else {
+            COLOR_BG = Color.parseColor("#F2F2F7")
+            COLOR_SURFACE = Color.parseColor("#FFFFFF")
+            COLOR_FIELD = Color.parseColor("#E5E5EA")
+            COLOR_SEPARATOR = Color.parseColor("#E5E5EA")
+            COLOR_TEXT_PRIMARY = Color.parseColor("#000000")
+            COLOR_TEXT_SECONDARY = Color.parseColor("#8E8E93")
+            COLOR_BLUE = Color.parseColor("#007AFF")
+            COLOR_GREEN = Color.parseColor("#34C759")
+            COLOR_ORANGE = Color.parseColor("#FF9500")
+            COLOR_RED = Color.parseColor("#FF3B30")
+        }
     }
 
     private lateinit var prefs: AppPrefs
@@ -113,10 +152,11 @@ class MainActivity : Activity() {
         settingsExpanded = !prefs.isPaired
         Shizuku.addRequestPermissionResultListener(shizukuPermListener)
 
+        applyPalette()
         window.statusBarColor = COLOR_BG
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            window.decorView.systemUiVisibility = if (isDarkMode) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
         }
 
         setContentView(buildRootView())
@@ -246,9 +286,13 @@ class MainActivity : Activity() {
         val btnSend = makePillButton("发剪贴板", filled = true) {
             startSyncService(SyncForegroundService.ACTION_MANUAL_SEND)
         }
+        val btnSendFile = makePillButton("发文件", filled = false) {
+            pickFilesToSend()
+        }
         actionRow.addView(btnPause, weightedParams())
-        actionRow.addView(btnReconnect, weightedParams(dp(8)))
-        actionRow.addView(btnSend, weightedParams(dp(8)))
+        actionRow.addView(btnReconnect, weightedParams(dp(6)))
+        actionRow.addView(btnSend, weightedParams(dp(6)))
+        actionRow.addView(btnSendFile, weightedParams(dp(6)))
         statusCard.addView(actionRow)
 
         btnPrivGrant = makePillButton("授权后台无感监听 (Root / Shizuku)", filled = false) {
@@ -316,11 +360,51 @@ class MainActivity : Activity() {
         keepCard.addView(keepRow)
         settingsDrawer.addView(keepCard, groupParams())
 
+        // About & Update Group
+        settingsDrawer.addView(makeSectionLabel("关于与安全"))
+        val aboutCard = makeGroupedSurface()
+        aboutCard.addView(TextView(this).apply {
+            text = "ClipBridge v${BuildConfig.VERSION_NAME} · 已自动跳过密码管理器敏感内容"
+            textSize = 12f
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setPadding(0, 0, 0, dp(10))
+        })
+        aboutCard.addView(makePillButton("检查 GitHub 更新", filled = false) { checkGithubUpdate() })
+        settingsDrawer.addView(aboutCard, groupParams())
+
         root.addView(settingsDrawer)
 
         // History Section (Primary Focus)
-        tvHistoryHeader = makeSectionLabel("历史记录")
-        root.addView(tvHistoryHeader)
+        val histHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(2), dp(10), dp(6))
+        }
+        tvHistoryHeader = TextView(this).apply {
+            text = "历史记录"
+            textSize = 12f
+            setTextColor(COLOR_TEXT_SECONDARY)
+        }
+        val btnClearHist = TextView(this).apply {
+            text = "清空"
+            textSize = 12f
+            setTextColor(COLOR_RED)
+            setPadding(dp(10), dp(4), dp(6), dp(4))
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("清空剪贴板历史")
+                    .setMessage("将清空本机所有历史记录（含已置顶条目），是否继续？")
+                    .setPositiveButton("清空") { _, _ ->
+                        HistoryStore.clear()
+                        toast("已清空历史记录")
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+        histHeaderRow.addView(tvHistoryHeader, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        histHeaderRow.addView(btnClearHist)
+        root.addView(histHeaderRow)
 
         etSearch = EditText(this).apply {
             hint = "搜索剪贴板历史"
@@ -358,7 +442,9 @@ class MainActivity : Activity() {
 
     private fun updateStatusUi(st: ServiceStatus) {
         val dotColor = when {
-            st.sleeping -> COLOR_ORANGE
+            !prefs.isPaired -> COLOR_TEXT_SECONDARY
+            st.authRejected -> COLOR_RED
+            st.sleeping || !st.wifiAvailable -> COLOR_ORANGE
             st.paused -> COLOR_ORANGE
             st.state == SyncWebSocketClient.State.CONNECTED -> COLOR_GREEN
             else -> COLOR_TEXT_SECONDARY
@@ -366,15 +452,21 @@ class MainActivity : Activity() {
         dotView.background = circleDrawable(dotColor)
         statusTitle.text = when {
             !prefs.isPaired -> "尚未配对电脑"
-            st.sleeping -> "已休眠 · 离家省电中"
+            st.sleeping || !st.wifiAvailable -> "已休眠 · 离家省电中"
             st.paused -> "同步已暂停"
             st.state == SyncWebSocketClient.State.CONNECTED -> "已连接 · ${st.pcName.ifEmpty { "Windows" }}"
             st.state == SyncWebSocketClient.State.CONNECTING -> "正在连接电脑"
-            else -> "等待连入 WiFi"
+            st.authRejected -> "配对已失效"
+            else -> "已连 WiFi · 未找到电脑"
         }
         statusSub.text = when {
             !prefs.isPaired -> "轻点右上角设置完成局域网配对"
-            st.sleeping -> "当前未连接 WiFi，回到家连入 WiFi 后自动唤醒"
+            st.sleeping || !st.wifiAvailable -> "当前未连接 WiFi，回到家连入 WiFi 后自动唤醒"
+            st.authRejected -> "电脑端已撤销或重置配对，请点右上角设置重新配对"
+            st.state != SyncWebSocketClient.State.CONNECTED && st.pcIp.isNotEmpty() -> {
+                val priv = if (st.shizukuActive) "后台监听就绪" else "未授权后台监听"
+                "请确认电脑已启动 ClipBridge · $priv"
+            }
             st.pcIp.isNotEmpty() -> {
                 val priv = if (st.shizukuActive) "后台监听就绪" else "未授权后台监听"
                 "${st.pcIp} · $priv"
@@ -565,12 +657,122 @@ class MainActivity : Activity() {
                 })
             }
             row.addView(TextView(this).apply {
-                text = "${fmt.format(Date(item.timestamp * 1000))} · ${item.origin.ifEmpty { "本机" }}"
+                val pinPrefix = if (item.pinned) "已置顶 · " else ""
+                text = "$pinPrefix${fmt.format(Date(item.timestamp * 1000))} · ${item.origin.ifEmpty { "本机" }}"
                 textSize = 12f
-                setTextColor(COLOR_TEXT_SECONDARY)
+                setTextColor(if (item.pinned) COLOR_BLUE else COLOR_TEXT_SECONDARY)
                 setPadding(0, dp(4), 0, 0)
             })
+            row.setOnLongClickListener {
+                val pinAction = if (item.pinned) "取消置顶" else "置顶此条"
+                AlertDialog.Builder(this)
+                    .setItems(arrayOf(pinAction, "删除此条")) { _, which ->
+                        when (which) {
+                            0 -> {
+                                HistoryStore.togglePin(item.id)
+                                toast(if (item.pinned) "已取消置顶" else "已置顶")
+                            }
+                            1 -> {
+                                HistoryStore.remove(item.id)
+                                toast("已删除")
+                            }
+                        }
+                    }
+                    .show()
+                true
+            }
             historyContainer.addView(row)
+        }
+    }
+
+    private fun pickFilesToSend() {
+        if (!prefs.isPaired) {
+            toast("请先完成电脑配对")
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        runCatching {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_PICK_FILES)
+        }.onFailure {
+            toast("无法打开系统文件选择器")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_PICK_FILES || resultCode != RESULT_OK || data == null) return
+        val uris = ArrayList<Uri>()
+        data.clipData?.let { cd ->
+            for (i in 0 until cd.itemCount) {
+                cd.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        } ?: data.data?.let { uris.add(it) }
+        if (uris.isEmpty()) return
+
+        val batch = ArrayList<PendingUpload>()
+        for (uri in uris.take(20)) {
+            FileUploader.prepareUpload(this, uri)?.let { batch.add(it) }
+        }
+        if (batch.isEmpty()) {
+            toast("无法读取所选文件")
+            return
+        }
+        if (SyncForegroundService.enqueueUploads(batch)) {
+            startSyncService(SyncForegroundService.ACTION_UPLOAD_FILES)
+            toast("正在发送 ${batch.size} 个文件到电脑…")
+        } else {
+            toast("发送队列已满，请稍后再试")
+        }
+    }
+
+    private fun checkGithubUpdate() {
+        toast("正在检查更新…")
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val conn = (URL(GITHUB_RELEASES_API).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                        requestMethod = "GET"
+                        setRequestProperty("Accept", "application/vnd.github+json")
+                        setRequestProperty("User-Agent", "ClipBridge/${BuildConfig.VERSION_NAME}")
+                    }
+                    try {
+                        if (conn.responseCode != 200) return@runCatching null
+                        val body = conn.inputStream.bufferedReader().readText()
+                        val obj = JSONObject(body)
+                        Pair(obj.optString("tag_name"), obj.optString("html_url", GITHUB_RELEASES_WEB))
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.getOrNull()
+            }
+            if (res == null || res.first.isEmpty()) {
+                toast("检查更新失败，请确认网络可访问 GitHub")
+                return@launch
+            }
+            val latest = res.first.removePrefix("v")
+            val current = BuildConfig.VERSION_NAME.removePrefix("v")
+            if (latest == current) {
+                toast("当前已是最新版本 v$current")
+            } else {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("发现新版本 ${res.first}")
+                    .setMessage("当前版本：v$current\n最新版本：${res.first}\n\n是否前往 GitHub 下载页面？")
+                    .setPositiveButton("前往下载") { _, _ ->
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(res.second)))
+                        }
+                    }
+                    .setNegativeButton("稍后", null)
+                    .show()
+            }
         }
     }
 
