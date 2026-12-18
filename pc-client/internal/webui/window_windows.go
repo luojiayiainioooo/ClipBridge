@@ -125,6 +125,17 @@ func isWindowsDarkMode() bool {
 	return v == 0
 }
 
+func applyDarkModeAttr(hwnd uintptr, darkMode bool) {
+	if hwnd == 0 {
+		return
+	}
+	var dark int32
+	if darkMode {
+		dark = 1
+	}
+	_, _, _ = procDwmSetWindowAttr.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
+}
+
 func applyLiquidGlassBackdrop(hwnd uintptr) {
 	if hwnd == 0 {
 		return
@@ -133,12 +144,8 @@ func applyLiquidGlassBackdrop(hwnd uintptr) {
 	margins := dwmMargins{-1, -1, -1, -1}
 	_, _, _ = procDwmExtendFrame.Call(hwnd, uintptr(unsafe.Pointer(&margins)))
 
-	// 2. 自动跟随 Windows 11 深浅色模式
-	var dark int32
-	if isWindowsDarkMode() {
-		dark = 1
-	}
-	_, _, _ = procDwmSetWindowAttr.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
+	// 2. 默认跟随 Windows 11 深浅色模式（支持前端实时切换）
+	applyDarkModeAttr(hwnd, isWindowsDarkMode())
 
 	// 3. 强制 Windows 11 圆角
 	var corner int32 = dwmwcpRound
@@ -245,6 +252,14 @@ func RunStandaloneWindow(targetURL string) {
 	procUISetForeground.Call(hwnd)
 
 	chromium := edge.NewChromium()
+	chromium.MessageCallback = func(msg string) {
+		switch strings.Trim(strings.TrimSpace(msg), `"`) {
+		case "theme:dark":
+			applyDarkModeAttr(hwnd, true)
+		case "theme:light":
+			applyDarkModeAttr(hwnd, false)
+		}
+	}
 	if local := os.Getenv("LOCALAPPDATA"); local != "" {
 		dp := filepath.Join(local, "ClipBridge", "WebView2")
 		_ = os.MkdirAll(dp, 0o700)

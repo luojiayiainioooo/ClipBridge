@@ -456,35 +456,41 @@ func (p *Panel) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 const indexHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipBridge</title><style>
-:root{
-  --bg:rgba(246,247,251,0.22);
-  --glass:rgba(255,255,255,0.50);
-  --glass-hover:rgba(255,255,255,0.68);
-  --glass-border:rgba(255,255,255,0.62);
-  --glass-rim:rgba(255,255,255,0.88);
+:root,html[data-theme="light"]{
+  --bg:rgba(244,246,252,0.26);
+  --glass:rgba(255,255,255,0.56);
+  --glass-hover:rgba(255,255,255,0.74);
+  --glass-border:rgba(255,255,255,0.68);
+  --glass-rim:rgba(255,255,255,0.92);
   --glass-shadow:0 10px 30px rgba(15,23,42,0.08),0 1px 2px rgba(15,23,42,0.04);
-  --field:rgba(255,255,255,0.44);
+  --field:rgba(255,255,255,0.48);
   --seg:rgba(120,120,128,0.14);
-  --seg-active:rgba(255,255,255,0.82);
+  --seg-active:rgba(255,255,255,0.86);
+  --thumb-bg:linear-gradient(180deg,rgba(255,255,255,0.84) 0%,rgba(255,255,255,0.46) 55%,rgba(255,255,255,0.62) 100%);
+  --thumb-border:rgba(255,255,255,0.88);
+  --thumb-shadow:inset 0 1.5px 1px rgba(255,255,255,0.96),inset 0 -1.5px 2px rgba(0,122,255,0.12),0 3px 12px rgba(0,0,0,0.10);
   --text:#111114;--muted:rgba(28,28,34,0.58);--border:rgba(60,60,67,0.12);
   --accent:#007aff;--ok:#28b84d;--warn:#f59e0b;--danger:#ff3b30;
-  --caustic:rgba(255,255,255,0.42);
+  --caustic:rgba(255,255,255,0.46);
   --ease-out:cubic-bezier(0.23,1,0.32,1);
 }
-@media(prefers-color-scheme:dark){:root{
-  --bg:rgba(12,12,16,0.24);
-  --glass:rgba(36,36,42,0.46);
-  --glass-hover:rgba(52,52,60,0.62);
+html[data-theme="dark"]{
+  --bg:rgba(10,11,15,0.36);
+  --glass:rgba(32,34,40,0.52);
+  --glass-hover:rgba(48,50,58,0.68);
   --glass-border:rgba(255,255,255,0.18);
   --glass-rim:rgba(255,255,255,0.28);
-  --glass-shadow:0 12px 34px rgba(0,0,0,0.36),0 1px 2px rgba(0,0,0,0.24);
-  --field:rgba(44,44,50,0.52);
+  --glass-shadow:0 12px 34px rgba(0,0,0,0.42),0 1px 2px rgba(0,0,0,0.28);
+  --field:rgba(40,42,48,0.58);
   --seg:rgba(255,255,255,0.09);
-  --seg-active:rgba(255,255,255,0.20);
-  --text:#f5f5f7;--muted:rgba(235,235,245,0.60);--border:rgba(255,255,255,0.10);
+  --seg-active:rgba(255,255,255,0.22);
+  --thumb-bg:linear-gradient(180deg,rgba(255,255,255,0.30) 0%,rgba(255,255,255,0.13) 55%,rgba(255,255,255,0.21) 100%);
+  --thumb-border:rgba(255,255,255,0.36);
+  --thumb-shadow:inset 0 1.5px 1px rgba(255,255,255,0.48),inset 0 -1.5px 2px rgba(10,132,255,0.24),0 4px 14px rgba(0,0,0,0.46);
+  --text:#f5f5f7;--muted:rgba(235,235,245,0.62);--border:rgba(255,255,255,0.10);
   --accent:#0a84ff;--ok:#30d158;--warn:#ff9f0a;--danger:#ff453a;
-  --caustic:rgba(255,255,255,0.14);
-}}
+  --caustic:rgba(255,255,255,0.15);
+}
 *{box-sizing:border-box;-webkit-user-select:none;user-select:none}
 input,pre{-webkit-user-select:text;user-select:text}
 html{background:transparent}
@@ -523,20 +529,13 @@ input.search:focus{background:var(--glass-hover);box-shadow:inset 0 1px 0 var(--
 .seg{position:relative;display:inline-flex;background:var(--seg);border:1px solid var(--glass-border);padding:3px;border-radius:999px;gap:0;flex:none;backdrop-filter:blur(20px) saturate(180%);-webkit-backdrop-filter:blur(20px) saturate(180%);box-shadow:inset 0 1px 2px rgba(0,0,0,0.08);touch-action:none;cursor:grab}
 .seg.dragging{cursor:grabbing}
 .seg-thumb{position:absolute;top:3px;left:3px;bottom:3px;border-radius:999px;pointer-events:none;z-index:1;
-  background:linear-gradient(180deg,rgba(255,255,255,0.78) 0%,rgba(255,255,255,0.42) 55%,rgba(255,255,255,0.58) 100%);
-  border:1px solid rgba(255,255,255,0.82);
-  box-shadow:inset 0 1.5px 1px rgba(255,255,255,0.95),inset 0 -1.5px 2px rgba(0,122,255,0.12),0 3px 12px rgba(0,0,0,0.10);
+  background:var(--thumb-bg);
+  border:1px solid var(--thumb-border);
+  box-shadow:var(--thumb-shadow);
   backdrop-filter:blur(10px) saturate(220%) brightness(1.06);-webkit-backdrop-filter:blur(10px) saturate(220%) brightness(1.06);
   transform:translate3d(var(--tx,0px),0,0) scaleX(var(--sx,1)) scaleY(var(--sy,1));
   transition:transform 280ms cubic-bezier(0.22,1.16,0.36,1),box-shadow 180ms var(--ease-out);
   overflow:hidden;will-change:transform}
-@media(prefers-color-scheme:dark){
-  .seg-thumb{
-    background:linear-gradient(180deg,rgba(255,255,255,0.28) 0%,rgba(255,255,255,0.12) 55%,rgba(255,255,255,0.20) 100%);
-    border-color:rgba(255,255,255,0.34);
-    box-shadow:inset 0 1.5px 1px rgba(255,255,255,0.48),inset 0 -1.5px 2px rgba(10,132,255,0.22),0 4px 14px rgba(0,0,0,0.42);
-  }
-}
 .seg.dragging .seg-thumb{
   transition:none;
   box-shadow:inset 0 2px 2px rgba(255,255,255,0.98),inset 0 -2px 4px rgba(10,132,255,0.26),0 6px 20px rgba(0,122,255,0.22),0 2px 8px rgba(0,0,0,0.14);
@@ -583,6 +582,7 @@ input.search:focus{background:var(--glass-hover);box-shadow:inset 0 1px 0 var(--
       </div>
     </div>
     <div class="actions">
+      <button id="btnTheme" onclick="toggleTheme()" title="切换白天/黑夜模式">夜间</button>
       <button onclick="document.getElementById('sendFileInput').click()">发文件</button>
       <button id="btnPause" onclick="togglePause()">暂停</button>
       <button class="primary" onclick="togglePair()">配对</button>
@@ -636,6 +636,24 @@ input.search:focus{background:var(--glass-hover);box-shadow:inset 0 1px 0 var(--
 
 <script>
 let curType='all',curLimit=50,searchTimer=null,pairingOpen=false,toastTimer=null,dragDepth=0;
+function applyTheme(mode){
+  const isDark=(mode==='dark');
+  document.documentElement.setAttribute('data-theme',isDark?'dark':'light');
+  const b=document.getElementById('btnTheme');
+  if(b)b.textContent=isDark?'日间':'夜间';
+  try{localStorage.setItem('cb_theme',isDark?'dark':'light');}catch(_){}
+  try{if(window.chrome&&window.chrome.webview)window.chrome.webview.postMessage('theme:'+(isDark?'dark':'light'));}catch(_){}
+}
+function toggleTheme(){
+  const cur=document.documentElement.getAttribute('data-theme')==='dark'?'dark':'light';
+  applyTheme(cur==='dark'?'light':'dark');
+}
+(function initTheme(){
+  let saved='';
+  try{saved=localStorage.getItem('cb_theme')||'';}catch(_){}
+  if(saved==='dark'||saved==='light'){applyTheme(saved);}
+  else{applyTheme(window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');}
+})();
 function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),2200);}
 function onSearchInput(){clearTimeout(searchTimer);searchTimer=setTimeout(()=>{curLimit=50;loadHistory();},150);}
 function setType(t,skipAnim){

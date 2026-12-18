@@ -91,6 +91,12 @@ class AppPrefs(context: Context) {
             prefs.edit().putBoolean(KEY_PAUSED, value).apply()
         }
 
+    var themeMode: String
+        get() = prefs.getString(KEY_THEME_MODE, "auto") ?: "auto"
+        set(value) {
+            prefs.edit().putString(KEY_THEME_MODE, value).apply()
+        }
+
     val isPaired: Boolean
         get() = sharedKey.isNotEmpty() && pcCertFp.isNotEmpty()
 
@@ -114,6 +120,7 @@ class AppPrefs(context: Context) {
         private const val KEY_LAST_PC_IP = "last_pc_ip"
         private const val KEY_LAST_PC_PORT = "last_pc_port"
         private const val KEY_PAUSED = "paused"
+        private const val KEY_THEME_MODE = "theme_mode"
         private const val DEFAULT_PORT = 28474
     }
 }
@@ -224,6 +231,7 @@ object HistoryStore {
     private val buffer = ArrayDeque<HistoryItem>()
     private var db: HistoryDb? = null
     private var currentQuery: String = ""
+    private var currentType: String = "all"
     private val _history = MutableStateFlow<List<HistoryItem>>(emptyList())
     private val _totalCount = MutableStateFlow(0)
 
@@ -260,6 +268,20 @@ object HistoryStore {
     fun setSearchQuery(query: String) {
         synchronized(lock) {
             currentQuery = query.trim()
+            if (db != null) {
+                reloadLocked()
+            } else {
+                _history.value = filterMemoryLocked()
+            }
+        }
+    }
+
+    fun setFilterType(type: String) {
+        synchronized(lock) {
+            currentType = when (type) {
+                "text", "image" -> type
+                else -> "all"
+            }
             if (db != null) {
                 reloadLocked()
             } else {
@@ -308,20 +330,23 @@ object HistoryStore {
     }
 
     fun snapshot(): List<HistoryItem> = synchronized(lock) {
-        db?.search(currentQuery, 200) ?: filterMemoryLocked()
+        db?.search(currentQuery, currentType, 200) ?: filterMemoryLocked()
     }
 
     private fun reloadLocked() {
         val database = db ?: return
         _totalCount.value = database.count()
-        _history.value = database.search(currentQuery, 100)
+        _history.value = database.search(currentQuery, currentType, 100)
     }
 
     private fun filterMemoryLocked(): List<HistoryItem> {
         val q = currentQuery.lowercase()
-        if (q.isEmpty()) return buffer.toList()
-        return buffer.filter {
-            (it.text?.lowercase()?.contains(q) == true) || it.origin.lowercase().contains(q)
+        return buffer.filter { item ->
+            val typeOk = currentType == "all" || item.type == currentType
+            val queryOk = q.isEmpty() ||
+                (item.text?.lowercase()?.contains(q) == true) ||
+                item.origin.lowercase().contains(q)
+            typeOk && queryOk
         }
     }
 }

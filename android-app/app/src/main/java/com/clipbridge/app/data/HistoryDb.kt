@@ -62,26 +62,32 @@ class HistoryDb(context: Context) : SQLiteOpenHelper(
         return true
     }
 
-    fun search(query: String, limit: Int = 100): List<HistoryItem> {
+    fun search(query: String, itemType: String = "all", limit: Int = 100): List<HistoryItem> {
         val db = readableDatabase
         val safeLimit = limit.coerceIn(1, 500)
         val trimmed = query.trim()
-        val cursor = if (trimmed.isEmpty()) {
-            db.rawQuery(
-                "SELECT id, type, hash, origin, text, image_path, width, height, ts, pinned FROM $TABLE_NAME ORDER BY pinned DESC, ts DESC, rowid DESC LIMIT ?",
-                arrayOf(safeLimit.toString())
-            )
-        } else {
+        val whereParts = ArrayList<String>()
+        val args = ArrayList<String>()
+        if (itemType == "text" || itemType == "image") {
+            whereParts.add("type = ?")
+            args.add(itemType)
+        }
+        if (trimmed.isNotEmpty()) {
             val escaped = trimmed
                 .replace("\\", "\\\\")
                 .replace("%", "\\%")
                 .replace("_", "\\_")
             val pattern = "%$escaped%"
-            db.rawQuery(
-                "SELECT id, type, hash, origin, text, image_path, width, height, ts, pinned FROM $TABLE_NAME WHERE (text LIKE ? ESCAPE '\\' OR origin LIKE ? ESCAPE '\\') ORDER BY pinned DESC, ts DESC, rowid DESC LIMIT ?",
-                arrayOf(pattern, pattern, safeLimit.toString())
-            )
+            whereParts.add("(text LIKE ? ESCAPE '\\' OR origin LIKE ? ESCAPE '\\')")
+            args.add(pattern)
+            args.add(pattern)
         }
+        val whereClause = if (whereParts.isEmpty()) "" else "WHERE ${whereParts.joinToString(" AND ")} "
+        args.add(safeLimit.toString())
+        val cursor = db.rawQuery(
+            "SELECT id, type, hash, origin, text, image_path, width, height, ts, pinned FROM $TABLE_NAME ${whereClause}ORDER BY pinned DESC, ts DESC, rowid DESC LIMIT ?",
+            args.toTypedArray()
+        )
         val out = ArrayList<HistoryItem>()
         cursor.use { c ->
             while (c.moveToNext()) {

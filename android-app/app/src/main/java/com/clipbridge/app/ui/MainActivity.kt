@@ -69,16 +69,19 @@ class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var isDarkMode: Boolean = false
-    private var COLOR_BG = Color.parseColor("#F2F2F7")
-    private var COLOR_SURFACE = Color.parseColor("#FFFFFF")
-    private var COLOR_FIELD = Color.parseColor("#E5E5EA")
-    private var COLOR_SEPARATOR = Color.parseColor("#E5E5EA")
-    private var COLOR_TEXT_PRIMARY = Color.parseColor("#000000")
-    private var COLOR_TEXT_SECONDARY = Color.parseColor("#8E8E93")
+    private var currentFilterType: String = "all"
+    private var COLOR_BG = Color.parseColor("#EEF2FA")
+    private var COLOR_SURFACE = Color.argb(175, 255, 255, 255)
+    private var COLOR_GLASS_BORDER = Color.argb(215, 255, 255, 255)
+    private var COLOR_FIELD = Color.argb(150, 255, 255, 255)
+    private var COLOR_SEPARATOR = Color.argb(30, 60, 60, 67)
+    private var COLOR_TEXT_PRIMARY = Color.parseColor("#111114")
+    private var COLOR_TEXT_SECONDARY = Color.argb(155, 28, 28, 34)
     private var COLOR_BLUE = Color.parseColor("#007AFF")
-    private var COLOR_GREEN = Color.parseColor("#34C759")
-    private var COLOR_ORANGE = Color.parseColor("#FF9500")
+    private var COLOR_GREEN = Color.parseColor("#28B84D")
+    private var COLOR_ORANGE = Color.parseColor("#F59E0B")
     private var COLOR_RED = Color.parseColor("#FF3B30")
+    private lateinit var segControl: LiquidSegmentedControl
 
     private companion object {
         const val REQ_PICK_FILES = 3001
@@ -87,29 +90,55 @@ class MainActivity : Activity() {
     }
 
     private fun applyPalette() {
-        isDarkMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val sysDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        isDarkMode = when (prefs.themeMode) {
+            "dark" -> true
+            "light" -> false
+            else -> sysDark
+        }
         if (isDarkMode) {
-            COLOR_BG = Color.parseColor("#000000")
-            COLOR_SURFACE = Color.parseColor("#1C1C1E")
-            COLOR_FIELD = Color.parseColor("#2C2C2E")
-            COLOR_SEPARATOR = Color.parseColor("#38383A")
-            COLOR_TEXT_PRIMARY = Color.parseColor("#FFFFFF")
-            COLOR_TEXT_SECONDARY = Color.parseColor("#8E8E93")
+            COLOR_BG = Color.parseColor("#0A0C12")
+            COLOR_SURFACE = Color.argb(150, 34, 38, 48)
+            COLOR_GLASS_BORDER = Color.argb(54, 255, 255, 255)
+            COLOR_FIELD = Color.argb(155, 42, 46, 56)
+            COLOR_SEPARATOR = Color.argb(28, 255, 255, 255)
+            COLOR_TEXT_PRIMARY = Color.parseColor("#F5F5F7")
+            COLOR_TEXT_SECONDARY = Color.argb(165, 235, 235, 245)
             COLOR_BLUE = Color.parseColor("#0A84FF")
             COLOR_GREEN = Color.parseColor("#30D158")
             COLOR_ORANGE = Color.parseColor("#FF9F0A")
             COLOR_RED = Color.parseColor("#FF453A")
         } else {
-            COLOR_BG = Color.parseColor("#F2F2F7")
-            COLOR_SURFACE = Color.parseColor("#FFFFFF")
-            COLOR_FIELD = Color.parseColor("#E5E5EA")
-            COLOR_SEPARATOR = Color.parseColor("#E5E5EA")
-            COLOR_TEXT_PRIMARY = Color.parseColor("#000000")
-            COLOR_TEXT_SECONDARY = Color.parseColor("#8E8E93")
+            COLOR_BG = Color.parseColor("#EEF2FA")
+            COLOR_SURFACE = Color.argb(185, 255, 255, 255)
+            COLOR_GLASS_BORDER = Color.argb(220, 255, 255, 255)
+            COLOR_FIELD = Color.argb(155, 255, 255, 255)
+            COLOR_SEPARATOR = Color.argb(30, 60, 60, 67)
+            COLOR_TEXT_PRIMARY = Color.parseColor("#111114")
+            COLOR_TEXT_SECONDARY = Color.argb(155, 28, 28, 34)
             COLOR_BLUE = Color.parseColor("#007AFF")
-            COLOR_GREEN = Color.parseColor("#34C759")
-            COLOR_ORANGE = Color.parseColor("#FF9500")
+            COLOR_GREEN = Color.parseColor("#28B84D")
+            COLOR_ORANGE = Color.parseColor("#F59E0B")
             COLOR_RED = Color.parseColor("#FF3B30")
+        }
+    }
+
+    private fun toggleThemeMode() {
+        prefs.themeMode = if (isDarkMode) "light" else "dark"
+        applyPalette()
+        applyStatusBarTheme()
+        setContentView(buildRootView())
+        updateStatusUi(SyncForegroundService.status.value)
+        renderHistory(HistoryStore.items.value)
+        val count = HistoryStore.totalCount.value
+        tvHistoryHeader.text = if (count > 0) "历史记录 · $count" else "历史记录"
+    }
+
+    private fun applyStatusBarTheme() {
+        window.statusBarColor = COLOR_BG
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (isDarkMode) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
         }
     }
 
@@ -153,11 +182,7 @@ class MainActivity : Activity() {
         Shizuku.addRequestPermissionResultListener(shizukuPermListener)
 
         applyPalette()
-        window.statusBarColor = COLOR_BG
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = if (isDarkMode) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-        }
+        applyStatusBarTheme()
 
         setContentView(buildRootView())
         requestNotificationPermissionIfNeeded()
@@ -192,7 +217,7 @@ class MainActivity : Activity() {
 
     private fun buildRootView(): View {
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(COLOR_BG)
+            background = makeAmbientBackground()
             isVerticalScrollBarEnabled = false
             clipToPadding = false
         }
@@ -228,15 +253,35 @@ class MainActivity : Activity() {
             setTextColor(COLOR_TEXT_PRIMARY)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        val btnThemeToggle = TextView(this).apply {
+            text = if (isDarkMode) "日间" else "夜间"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            minWidth = dp(52)
+            minHeight = dp(36)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = makeGlassDrawable(dp(999))
+            applyPressFeedback(this)
+            setOnClickListener { toggleThemeMode() }
+        }
+        navRow.addView(
+            btnThemeToggle,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            }
+        )
         btnSettingsToggle = TextView(this).apply {
             text = if (settingsExpanded) "完成" else "设置"
-            textSize = 15f
+            textSize = 13f
             gravity = Gravity.CENTER
-            minWidth = dp(48)
-            minHeight = dp(44)
+            minWidth = dp(52)
+            minHeight = dp(36)
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COLOR_BLUE)
-            setPadding(dp(14), dp(10), dp(6), dp(10))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = makeGlassDrawable(dp(999))
             applyPressFeedback(this)
             setOnClickListener {
                 settingsExpanded = !settingsExpanded
@@ -408,12 +453,12 @@ class MainActivity : Activity() {
 
         etSearch = EditText(this).apply {
             hint = "搜索剪贴板历史"
-            textSize = 15f
+            textSize = 14f
             setTextColor(COLOR_TEXT_PRIMARY)
             setHintTextColor(COLOR_TEXT_SECONDARY)
             setSingleLine(true)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = roundedRect(COLOR_FIELD, dp(10))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = makeGlassFieldDrawable(dp(999))
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
@@ -425,13 +470,31 @@ class MainActivity : Activity() {
         root.addView(
             etSearch,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+        )
+
+        segControl = LiquidSegmentedControl(
+            context = this,
+            labels = listOf("全部", "文字", "图片"),
+            keys = listOf("all", "text", "image")
+        ) { type ->
+            currentFilterType = type
+            HistoryStore.setFilterType(type)
+        }.apply {
+            setDarkMode(isDarkMode)
+            setSelectedKey(currentFilterType, animate = false)
+        }
+        root.addView(
+            segControl,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)).apply {
                 bottomMargin = dp(12)
             }
         )
 
         val histCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedRect(COLOR_SURFACE, dp(16))
+            background = makeGlassDrawable(dp(16))
         }
         historyContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         histCard.addView(historyContainer)
@@ -817,7 +880,7 @@ class MainActivity : Activity() {
 
     private fun makeGroupedSurface(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = roundedRect(COLOR_SURFACE, dp(16))
+        background = makeGlassDrawable(dp(16))
         setPadding(dp(16), dp(14), dp(16), dp(14))
     }
 
@@ -835,12 +898,12 @@ class MainActivity : Activity() {
         onClick: () -> Unit
     ): TextView = TextView(this).apply {
         text = label
-        textSize = 15f
+        textSize = 13f
         gravity = Gravity.CENTER
         setTypeface(Typeface.DEFAULT_BOLD)
         setTextColor(textColor)
-        setPadding(dp(12), dp(10), dp(12), dp(10))
-        background = roundedRect(if (filled) COLOR_BLUE else COLOR_BG, dp(10))
+        setPadding(dp(10), dp(9), dp(10), dp(9))
+        background = if (filled) makePrimaryGlassButton() else makeGlassDrawable(dp(999))
         applyPressFeedback(this)
         setOnClickListener { onClick() }
     }
@@ -848,12 +911,54 @@ class MainActivity : Activity() {
     private fun makeInputField(hintText: String, initial: String): EditText = EditText(this).apply {
         hint = hintText
         setText(initial)
-        textSize = 15f
+        textSize = 14f
         setTextColor(COLOR_TEXT_PRIMARY)
         setHintTextColor(COLOR_TEXT_SECONDARY)
         setSingleLine(true)
-        setPadding(dp(12), dp(10), dp(12), dp(10))
-        background = roundedRect(COLOR_BG, dp(10))
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        background = makeGlassFieldDrawable(dp(12))
+    }
+
+    private fun makeAmbientBackground(): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        if (isDarkMode) intArrayOf(
+            Color.parseColor("#0B0F1A"),
+            Color.parseColor("#0A0C12"),
+            Color.parseColor("#11101C")
+        ) else intArrayOf(
+            Color.parseColor("#E6EEFC"),
+            Color.parseColor("#F2F4F9"),
+            Color.parseColor("#ECE8F8")
+        )
+    )
+
+    private fun makeGlassDrawable(radiusPx: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(COLOR_SURFACE)
+        setStroke(maxOf(1, dp(1)), COLOR_GLASS_BORDER)
+        cornerRadius = radiusPx.toFloat()
+    }
+
+    private fun makeGlassFieldDrawable(radiusPx: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(COLOR_FIELD)
+        setStroke(maxOf(1, dp(1)), COLOR_GLASS_BORDER)
+        cornerRadius = radiusPx.toFloat()
+    }
+
+    private fun makePrimaryGlassButton(): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        if (isDarkMode) intArrayOf(
+            Color.parseColor("#1A8CFF"),
+            Color.parseColor("#0070E0")
+        ) else intArrayOf(
+            Color.parseColor("#1888FF"),
+            Color.parseColor("#0070EC")
+        )
+    ).apply {
+        shape = GradientDrawable.RECTANGLE
+        setStroke(maxOf(1, dp(1)), Color.argb(110, 255, 255, 255))
+        cornerRadius = dp(999).toFloat()
     }
 
     @SuppressLint("ClickableViewAccessibility")
