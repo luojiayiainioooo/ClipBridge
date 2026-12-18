@@ -520,10 +520,40 @@ button.copied{background:rgba(52,199,89,0.20);border-color:rgba(52,199,89,0.45);
 .search-bar{display:flex;align-items:center;gap:10px}
 input.search{flex:1;min-width:0;padding:8px 14px;border-radius:999px;border:1px solid var(--glass-border);background:var(--field);color:var(--text);font-size:14px;outline:none;box-shadow:inset 0 1px 0 var(--glass-rim);backdrop-filter:blur(20px) saturate(170%);-webkit-backdrop-filter:blur(20px) saturate(170%);transition:box-shadow 140ms ease,background-color 140ms ease}
 input.search:focus{background:var(--glass-hover);box-shadow:inset 0 1px 0 var(--glass-rim),0 0 0 2.5px rgba(0,122,255,0.32)}
-.seg{display:inline-flex;background:var(--seg);border:1px solid var(--glass-border);padding:2px;border-radius:999px;gap:2px;flex:none;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
-.seg button{border:none;box-shadow:none;backdrop-filter:none;background:transparent;color:var(--text);padding:5px 12px;border-radius:999px;font-size:12px;font-weight:500}
-.seg button:hover{background:transparent;opacity:0.8}
-.seg button.active{background:var(--seg-active);color:var(--text);font-weight:600;box-shadow:inset 0 1px 0 var(--glass-rim),0 2px 6px rgba(0,0,0,0.08)}
+.seg{position:relative;display:inline-flex;background:var(--seg);border:1px solid var(--glass-border);padding:3px;border-radius:999px;gap:0;flex:none;backdrop-filter:blur(20px) saturate(180%);-webkit-backdrop-filter:blur(20px) saturate(180%);box-shadow:inset 0 1px 2px rgba(0,0,0,0.08);touch-action:none;cursor:grab}
+.seg.dragging{cursor:grabbing}
+.seg-thumb{position:absolute;top:3px;left:3px;bottom:3px;border-radius:999px;pointer-events:none;z-index:1;
+  background:linear-gradient(180deg,rgba(255,255,255,0.78) 0%,rgba(255,255,255,0.42) 55%,rgba(255,255,255,0.58) 100%);
+  border:1px solid rgba(255,255,255,0.82);
+  box-shadow:inset 0 1.5px 1px rgba(255,255,255,0.95),inset 0 -1.5px 2px rgba(0,122,255,0.12),0 3px 12px rgba(0,0,0,0.10);
+  backdrop-filter:blur(10px) saturate(220%) brightness(1.06);-webkit-backdrop-filter:blur(10px) saturate(220%) brightness(1.06);
+  transform:translate3d(var(--tx,0px),0,0) scaleX(var(--sx,1)) scaleY(var(--sy,1));
+  transition:transform 280ms cubic-bezier(0.22,1.16,0.36,1),box-shadow 180ms var(--ease-out);
+  overflow:hidden;will-change:transform}
+@media(prefers-color-scheme:dark){
+  .seg-thumb{
+    background:linear-gradient(180deg,rgba(255,255,255,0.28) 0%,rgba(255,255,255,0.12) 55%,rgba(255,255,255,0.20) 100%);
+    border-color:rgba(255,255,255,0.34);
+    box-shadow:inset 0 1.5px 1px rgba(255,255,255,0.48),inset 0 -1.5px 2px rgba(10,132,255,0.22),0 4px 14px rgba(0,0,0,0.42);
+  }
+}
+.seg.dragging .seg-thumb{
+  transition:none;
+  box-shadow:inset 0 2px 2px rgba(255,255,255,0.98),inset 0 -2px 4px rgba(10,132,255,0.26),0 6px 20px rgba(0,122,255,0.22),0 2px 8px rgba(0,0,0,0.14);
+}
+.seg-thumb::before{content:"";position:absolute;inset:-40% -30%;pointer-events:none;
+  background:linear-gradient(calc(108deg + var(--tilt,0deg)),transparent 22%,rgba(120,210,255,0.38) 40%,rgba(255,255,255,0.92) 50%,rgba(195,165,255,0.32) 60%,transparent 78%);
+  transform:translateX(var(--refract,0%));
+  opacity:calc(0.28 + var(--energy,0)*0.72);
+  transition:opacity 180ms var(--ease-out);
+  mix-blend-mode:screen}
+.seg-thumb::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+  background:radial-gradient(60% 80% at calc(50% + var(--caustic-x,0%)) 15%,rgba(255,255,255,0.75),transparent 70%);
+  opacity:calc(0.45 + var(--energy,0)*0.55)}
+.seg button{position:relative;z-index:2;border:none;box-shadow:none;backdrop-filter:none;background:transparent;color:var(--muted);padding:5px 14px;border-radius:999px;font-size:12px;font-weight:500;transition:color 140ms ease;cursor:inherit}
+.seg button:hover{background:transparent;color:var(--text)}
+.seg button:active{transform:none;opacity:1}
+.seg button.active{background:transparent;color:var(--text);font-weight:600;box-shadow:none}
 .sec-head{display:flex;align-items:center;justify-content:space-between;padding:0 6px 6px}
 .sec-title{font-size:12px;font-weight:600;color:var(--muted)}
 .list{display:grid;gap:0}
@@ -588,10 +618,11 @@ input.search:focus{background:var(--glass-hover);box-shadow:inset 0 1px 0 var(--
     </div>
     <div class="search-bar" style="margin-bottom:10px">
       <input id="q" class="search" placeholder="搜索剪贴板（Ctrl+K）" oninput="onSearchInput()">
-      <div class="seg">
-        <button id="t_all" class="active" onclick="setType('all')">全部</button>
-        <button id="t_text" onclick="setType('text')">文字</button>
-        <button id="t_image" onclick="setType('image')">图片</button>
+      <div id="typeSeg" class="seg">
+        <div id="segThumb" class="seg-thumb"></div>
+        <button id="t_all" class="active" data-seg="all">全部</button>
+        <button id="t_text" data-seg="text">文字</button>
+        <button id="t_image" data-seg="image">图片</button>
       </div>
     </div>
     <div class="card">
@@ -607,7 +638,112 @@ input.search:focus{background:var(--glass-hover);box-shadow:inset 0 1px 0 var(--
 let curType='all',curLimit=50,searchTimer=null,pairingOpen=false,toastTimer=null,dragDepth=0;
 function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),2200);}
 function onSearchInput(){clearTimeout(searchTimer);searchTimer=setTimeout(()=>{curLimit=50;loadHistory();},150);}
-function setType(t){curType=t;curLimit=50;['all','text','image'].forEach(k=>document.getElementById('t_'+k).classList.toggle('active',k===t));loadHistory();}
+function setType(t,skipAnim){
+  curType=t;curLimit=50;
+  ['all','text','image'].forEach(k=>document.getElementById('t_'+k).classList.toggle('active',k===t));
+  snapSegThumb(t,skipAnim);
+  loadHistory();
+}
+const SEG_KEYS=['all','text','image'];
+let segDrag={active:false,pointerId:-1,startX:0,baseTx:0,curTx:0,lastX:0,lastT:0,moved:false,hoverIdx:0};
+function getSegMetrics(){
+  const seg=document.getElementById('typeSeg');
+  const btns=SEG_KEYS.map(k=>document.getElementById('t_'+k));
+  const segRect=seg.getBoundingClientRect();
+  return {seg,btns,segRect,pad:3};
+}
+function snapSegThumb(typeKey,skipFlash){
+  const thumb=document.getElementById('segThumb');
+  const idx=Math.max(0,SEG_KEYS.indexOf(typeKey));
+  const {btns,segRect,pad}=getSegMetrics();
+  const r=btns[idx].getBoundingClientRect();
+  const tx=r.left-segRect.left-pad;
+  thumb.style.width=r.width+'px';
+  thumb.style.setProperty('--tx',tx+'px');
+  thumb.style.setProperty('--sx','1');
+  thumb.style.setProperty('--sy','1');
+  thumb.style.setProperty('--tilt','0deg');
+  thumb.style.setProperty('--caustic-x','0%');
+  if(!skipFlash){
+    thumb.style.setProperty('--energy','0.85');
+    thumb.style.setProperty('--refract',((idx-1)*24)+'%');
+    setTimeout(()=>{thumb.style.setProperty('--energy','0');thumb.style.setProperty('--refract','0%');},260);
+  }else{
+    thumb.style.setProperty('--energy','0');
+    thumb.style.setProperty('--refract','0%');
+  }
+}
+(function initLiquidSeg(){
+  const seg=document.getElementById('typeSeg');
+  const thumb=document.getElementById('segThumb');
+  seg.addEventListener('pointerdown',e=>{
+    if(e.button!==0)return;
+    const {btns,segRect,pad}=getSegMetrics();
+    const curIdx=Math.max(0,SEG_KEYS.indexOf(curType));
+    const r=btns[curIdx].getBoundingClientRect();
+    segDrag={active:true,pointerId:e.pointerId,startX:e.clientX,baseTx:r.left-segRect.left-pad,curTx:r.left-segRect.left-pad,lastX:e.clientX,lastT:performance.now(),moved:false,hoverIdx:curIdx};
+    seg.setPointerCapture(e.pointerId);
+    seg.classList.add('dragging');
+    thumb.style.setProperty('--sx','1.05');
+    thumb.style.setProperty('--sy','1.08');
+    thumb.style.setProperty('--energy','0.55');
+  });
+  seg.addEventListener('pointermove',e=>{
+    if(!segDrag.active||e.pointerId!==segDrag.pointerId)return;
+    const dx=e.clientX-segDrag.startX;
+    if(Math.abs(dx)>3)segDrag.moved=true;
+    const {btns,segRect,pad}=getSegMetrics();
+    const minTx=0;
+    const lastR=btns[btns.length-1].getBoundingClientRect();
+    const curR=btns[segDrag.hoverIdx].getBoundingClientRect();
+    const maxTx=Math.max(0,lastR.right-segRect.left-pad-curR.width);
+    let rawTx=segDrag.baseTx+dx;
+    if(rawTx<minTx)rawTx=minTx+(rawTx-minTx)*0.22;
+    else if(rawTx>maxTx)rawTx=maxTx+(rawTx-maxTx)*0.22;
+    const now=performance.now();
+    const dt=Math.max(8,now-segDrag.lastT);
+    const vx=(e.clientX-segDrag.lastX)/dt;
+    segDrag.lastX=e.clientX;segDrag.lastT=now;segDrag.curTx=rawTx;
+    const speed=Math.min(1.6,Math.abs(vx));
+    const sx=(1.04+speed*0.14).toFixed(3);
+    const sy=(1.07-speed*0.06).toFixed(3);
+    const tilt=Math.max(-22,Math.min(22,vx*16)).toFixed(1)+'deg';
+    const refract=Math.max(-42,Math.min(42,vx*36)).toFixed(1)+'%';
+    const caustic=Math.max(-35,Math.min(35,vx*28)).toFixed(1)+'%';
+    const energy=Math.min(1,0.45+speed*0.65).toFixed(2);
+    thumb.style.setProperty('--tx',rawTx.toFixed(1)+'px');
+    thumb.style.setProperty('--sx',sx);
+    thumb.style.setProperty('--sy',sy);
+    thumb.style.setProperty('--tilt',tilt);
+    thumb.style.setProperty('--refract',refract);
+    thumb.style.setProperty('--caustic-x',caustic);
+    thumb.style.setProperty('--energy',energy);
+    const centerX=segRect.left+pad+rawTx+curR.width/2;
+    let best=0,bestDist=1e9;
+    btns.forEach((b,i)=>{const br=b.getBoundingClientRect();const d=Math.abs(centerX-(br.left+br.width/2));if(d<bestDist){bestDist=d;best=i;}});
+    if(best!==segDrag.hoverIdx){
+      segDrag.hoverIdx=best;
+      thumb.style.width=btns[best].getBoundingClientRect().width+'px';
+      SEG_KEYS.forEach((k,i)=>btns[i].classList.toggle('active',i===best));
+    }
+  });
+  function endSegDrag(e){
+    if(!segDrag.active)return;
+    segDrag.active=false;
+    seg.classList.remove('dragging');
+    try{seg.releasePointerCapture(e.pointerId);}catch(_){}
+    let targetKey=SEG_KEYS[segDrag.hoverIdx];
+    if(!segDrag.moved){
+      const btn=document.elementFromPoint(e.clientX,e.clientY)?.closest('button[data-seg]');
+      if(btn)targetKey=btn.getAttribute('data-seg');
+    }
+    setType(targetKey,false);
+  }
+  seg.addEventListener('pointerup',endSegDrag);
+  seg.addEventListener('pointercancel',endSegDrag);
+  window.addEventListener('resize',()=>snapSegThumb(curType,true));
+  requestAnimationFrame(()=>snapSegThumb(curType,true));
+})();
 function loadMore(){curLimit+=50;loadHistory();}
 function fmtSize(n){if(n>=1073741824)return(n/1073741824).toFixed(2)+' GB';if(n>=1048576)return(n/1048576).toFixed(2)+' MB';if(n>=1024)return(n/1024).toFixed(1)+' KB';return n+' B';}
 function esc(s){return(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
