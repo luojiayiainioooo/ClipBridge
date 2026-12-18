@@ -29,3 +29,4 @@
 - **已配对自动收起设置**：主屏聚焦「状态 + 搜索 + 剪贴板历史」，配对与系统保活折叠在右上角「设置」入口内。
 - **即时按下反馈**：按钮与列表项响应 `ACTION_DOWN` / `:active`（`scale(0.97)`，`100ms ease-out`），杜绝拖沓装饰动画。
 - **状态栏与安全区（用户纠正）**：Android 15+ 默认 Edge-to-Edge，主容器必须通过 `ViewCompat.setOnApplyWindowInsetsListener` 动态加上 `systemBars() or displayCutout()` 的顶部/底部安全内边距，且顶部「设置」等可点击项触控热区不小于 `44dp`，防止顶到状态栏点不到。
+- **桌面端液态玻璃（用户明确偏好）**：Windows 独立窗口采用 `DwmExtendFrameIntoClientArea(-1)` + `DWMWA_SYSTEMBACKDROP_TYPE = 3`（Windows 11 原生 GPU 实时 Acrylic 模糊）+ WebView2 全透明底板（`Alpha = 0`），拖动窗口时背后桌面与其他窗口 100% 实时模糊透传；表层卡片使用 Apple Liquid Glass 半透玻璃层、顶部折射亮边与鼠标实时高光追踪，且仅在独立子进程按需运行，关窗彻底释放内存。
