@@ -89,6 +89,7 @@ class SyncForegroundService : Service() {
 
     @Volatile private var wifiAvailable = false
     @Volatile private var sleeping = false
+    @Volatile private var userStopped = false
     @Volatile private var currentIp = ""
 
     override fun onCreate() {
@@ -104,6 +105,7 @@ class SyncForegroundService : Service() {
         )
         createNotificationChannel()
         startForegroundInternal()
+        WifiWakeScheduler.armAll(this)
         registerWifiWatchdog()
         if (wifiAvailable) {
             monitor.start()
@@ -126,6 +128,8 @@ class SyncForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                userStopped = true
+                WifiWakeScheduler.cancelAll(this)
                 wsClient.disconnect()
                 stopSelf()
                 return START_NOT_STICKY
@@ -155,6 +159,14 @@ class SyncForegroundService : Service() {
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ dataSync 前台服务 6 小时配额到期前，预约 JobScheduler 3 秒后无缝重启。
+        if (prefs.isPaired && !userStopped) {
+            WifiWakeScheduler.scheduleWifiWakeJob(this, 3_000L)
+        }
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         unregisterWifiWatchdog()
@@ -163,6 +175,9 @@ class SyncForegroundService : Service() {
         wsClient.disconnect()
         scope.cancel()
         _status.value = ServiceStatus()
+        if (prefs.isPaired && !userStopped) {
+            WifiWakeScheduler.scheduleWifiWakeJob(this, 2_000L)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -220,6 +235,9 @@ class SyncForegroundService : Service() {
         wsClient.disconnect()
         // Stop Root/Shizuku daemon when away from WiFi to achieve near-zero battery & RAM overhead.
         monitor.stop()
+        // 预先向系统注册 WiFi 上线唤醒 Job 与 PendingIntent，即使户外期间被系统杀后台，回家连入 WiFi 也能自动拉起。
+        WifiWakeScheduler.registerSystemWifiPendingIntent(this)
+        WifiWakeScheduler.scheduleWifiWakeJob(this, 1_000L)
         publishStatus(SyncWebSocketClient.State.DISCONNECTED)
     }
 

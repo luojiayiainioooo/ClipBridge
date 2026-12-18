@@ -8,12 +8,11 @@ import com.clipbridge.app.data.AppPrefs
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+        val act = intent.action
+        if (act == Intent.ACTION_BOOT_COMPLETED || act == Intent.ACTION_MY_PACKAGE_REPLACED) {
             if (AppPrefs(context).isPaired) {
-                val svc = Intent(context, SyncForegroundService::class.java).apply {
-                    action = SyncForegroundService.ACTION_START
-                }
-                ContextCompat.startForegroundService(context, svc)
+                WifiWakeScheduler.armAll(context)
+                WifiWakeScheduler.tryStartSyncService(context, act ?: "BootReceiver")
             }
         }
     }
