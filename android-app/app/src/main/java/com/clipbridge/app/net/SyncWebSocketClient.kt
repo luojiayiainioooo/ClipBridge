@@ -222,7 +222,7 @@ class SyncWebSocketClient {
                 this@SyncWebSocketClient.webSocket = webSocket
                 lastActivity = System.currentTimeMillis()
                 _state.value = State.CONNECTED
-                startPing(webSocket)
+                startPing(webSocket, closedCallback)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -384,7 +384,7 @@ class SyncWebSocketClient {
         runCatching { c.dispatcher.executorService.shutdown() }
     }
 
-    private fun startPing(ws: WebSocket) {
+    private fun startPing(ws: WebSocket, closedCallback: (String) -> Unit) {
         pingJob?.cancel()
         pingJob = scope.launch {
             while (isActive) {
@@ -394,7 +394,10 @@ class SyncWebSocketClient {
 
                 val now = System.currentTimeMillis()
                 if (now - lastActivity > SILENCE_TIMEOUT_MS) {
+                    this@SyncWebSocketClient.webSocket = null
                     runCatching { ws.cancel() }
+                    _state.value = State.DISCONNECTED
+                    closedCallback("ping timeout")
                     return@launch
                 }
 
@@ -404,6 +407,10 @@ class SyncWebSocketClient {
                 }.toString()
 
                 if (!runCatching { ws.send(ping) }.getOrDefault(false)) {
+                    this@SyncWebSocketClient.webSocket = null
+                    runCatching { ws.cancel() }
+                    _state.value = State.DISCONNECTED
+                    closedCallback("ping send failed")
                     return@launch
                 }
             }

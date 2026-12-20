@@ -145,12 +145,20 @@ class SyncForegroundService : Service() {
                 scope.launch { monitor.manualReadAndEmit() }
             }
             ACTION_RECONNECT -> {
-                triggerConnectNow()
+                wifiAvailable = WifiWakeScheduler.isOnWifi(this)
+                if (wifiAvailable) {
+                    sleeping = false
+                    monitor.start()
+                    triggerConnectNow()
+                } else {
+                    enterOutdoorSleep()
+                }
             }
             ACTION_UPLOAD_FILES -> {
                 // Upload queue is already populated via companion enqueueUploads(); foreground service keeps process alive.
             }
             else -> {
+                wifiAvailable = WifiWakeScheduler.isOnWifi(this)
                 if (wifiAvailable) {
                     wakeFromSleep()
                 } else {
@@ -160,6 +168,15 @@ class SyncForegroundService : Service() {
         }
         publishStatus(wsClient.state.value)
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // 用户划掉或关闭界面任务时，后台同步服务保持独立运行并补挂 WiFi 唤醒兜底。
+        if (prefs.isPaired && !userStopped) {
+            WifiWakeScheduler.armAll(this)
+            WifiWakeScheduler.scheduleWifiWakeJob(this, 1_500L)
+        }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -247,7 +264,7 @@ class SyncForegroundService : Service() {
     private fun wakeFromSleep() {
         sleeping = false
         monitor.start()
-        if (prefs.isPaired && wsClient.state.value == SyncWebSocketClient.State.DISCONNECTED) {
+        if (prefs.isPaired && (wsClient.state.value != SyncWebSocketClient.State.CONNECTED || connectLoopJob?.isActive != true)) {
             triggerConnectNow()
         } else {
             publishStatus(wsClient.state.value)
@@ -424,10 +441,17 @@ class SyncForegroundService : Service() {
 
     private fun startForegroundInternal() {
         val notif = buildNotification(_status.value)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, notif)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+        }.onFailure {
+            if (prefs.isPaired && !userStopped) {
+                WifiWakeScheduler.scheduleWifiWakeJob(this, 5_000L)
+            }
+            stopSelf()
         }
     }
 
