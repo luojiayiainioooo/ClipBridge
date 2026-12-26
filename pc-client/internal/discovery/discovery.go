@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"clipbridge/internal/auth"
 	"clipbridge/internal/config"
@@ -24,6 +25,38 @@ const (
 	maxUDPPacketBytes = 1024
 	udpMagic          = "CLIPBRIDGE_V1"
 )
+
+var (
+	mdnsQuickNeedle = []byte("clipbridge")
+	lanIPCacheMu    sync.Mutex
+	lanIPCacheVal   string
+	lanIPCacheAt    time.Time
+)
+
+func containsASCIICaseInsensitive(haystack, lowerNeedle []byte) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(haystack) < n {
+		return false
+	}
+	limit := len(haystack) - n
+	for i := 0; i <= limit; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			b := haystack[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
 
 type udpRequest struct {
 	Magic        string `json:"magic"`
@@ -65,7 +98,16 @@ func NewService(cfg *config.Store, authMgr *auth.Manager, certFP string) *Servic
 }
 
 // GetPreferredLANIP returns the preferred LAN IPv4 address of this machine.
+// 内置 10 秒缓存，避免局域网发现与状态查询重复枚举全机网卡。
 func GetPreferredLANIP() string {
+	lanIPCacheMu.Lock()
+	if lanIPCacheVal != "" && time.Since(lanIPCacheAt) < 10*time.Second {
+		v := lanIPCacheVal
+		lanIPCacheMu.Unlock()
+		return v
+	}
+	lanIPCacheMu.Unlock()
+
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return "127.0.0.1"
@@ -112,8 +154,12 @@ func GetPreferredLANIP() string {
 		}
 	}
 	if bestIP == "" {
-		return "127.0.0.1"
+		bestIP = "127.0.0.1"
 	}
+	lanIPCacheMu.Lock()
+	lanIPCacheVal = bestIP
+	lanIPCacheAt = time.Now()
+	lanIPCacheMu.Unlock()
 	return bestIP
 }
 
@@ -334,6 +380,15 @@ func (s *Service) mdnsLoop(ctx context.Context, conn *net.UDPConn) {
 			continue
 		}
 		if n < 12 {
+			continue
+		}
+		// 零分配快速预过滤：仅处理 DNS 查询包且负载中包含 "clipbridge" 特征字的报文，
+		// 直接丢弃局域网内 99.9% 的无关 mDNS 广播，避免开协程与枚举网卡带来的 CPU 消耗。
+		flags := binary.BigEndian.Uint16(buf[2:4])
+		if flags&0x8000 != 0 {
+			continue
+		}
+		if !containsASCIICaseInsensitive(buf[12:n], mdnsQuickNeedle) {
 			continue
 		}
 		packet := make([]byte, n)

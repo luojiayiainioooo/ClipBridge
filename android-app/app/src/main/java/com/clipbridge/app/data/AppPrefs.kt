@@ -2,6 +2,7 @@ package com.clipbridge.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -46,19 +47,43 @@ class AppPrefs(context: Context) {
     var sharedKey: String
         get() {
             val raw = prefs.getString(KEY_SHARED_KEY, "") ?: ""
-            if (raw.isEmpty()) return ""
-            if (!raw.startsWith(KS_PREFIX)) {
-                val enc = KeystoreSecretBox.encrypt(raw)
-                if (enc != raw) {
-                    prefs.edit().putString(KEY_SHARED_KEY, enc).apply()
-                }
-                return raw
+            if (raw.isEmpty()) {
+                cachedRawKey = ""
+                cachedPlainKey = ""
+                return ""
             }
-            return KeystoreSecretBox.decrypt(raw)
+            // 命中内存缓存直接返回，避免每次检查 isPaired 都触发 AndroidKeyStore 硬件解密与 Binder IPC。
+            if (raw == cachedRawKey && cachedPlainKey.isNotEmpty()) {
+                return cachedPlainKey
+            }
+            synchronized(keyCacheLock) {
+                if (raw == cachedRawKey && cachedPlainKey.isNotEmpty()) {
+                    return cachedPlainKey
+                }
+                if (!raw.startsWith(KS_PREFIX)) {
+                    val enc = KeystoreSecretBox.encrypt(raw)
+                    if (enc != raw) {
+                        prefs.edit().putString(KEY_SHARED_KEY, enc).apply()
+                        cachedRawKey = enc
+                    } else {
+                        cachedRawKey = raw
+                    }
+                    cachedPlainKey = raw
+                    return raw
+                }
+                val dec = KeystoreSecretBox.decrypt(raw)
+                cachedRawKey = raw
+                cachedPlainKey = dec
+                return dec
+            }
         }
         set(value) {
-            val toStore = if (value.isEmpty()) "" else KeystoreSecretBox.encrypt(value)
-            prefs.edit().putString(KEY_SHARED_KEY, toStore).apply()
+            synchronized(keyCacheLock) {
+                val toStore = if (value.isEmpty()) "" else KeystoreSecretBox.encrypt(value)
+                prefs.edit().putString(KEY_SHARED_KEY, toStore).apply()
+                cachedRawKey = toStore
+                cachedPlainKey = value
+            }
         }
 
     var pcCertFp: String
@@ -101,6 +126,10 @@ class AppPrefs(context: Context) {
         get() = sharedKey.isNotEmpty() && pcCertFp.isNotEmpty()
 
     fun clearPairing() {
+        synchronized(keyCacheLock) {
+            cachedRawKey = ""
+            cachedPlainKey = ""
+        }
         prefs.edit()
             .putString(KEY_SHARED_KEY, "")
             .putString(KEY_PC_CERT_FP, "")
@@ -110,6 +139,9 @@ class AppPrefs(context: Context) {
     }
 
     companion object {
+        private val keyCacheLock = Any()
+        @Volatile private var cachedRawKey: String = ""
+        @Volatile private var cachedPlainKey: String = ""
         private const val PREFS_NAME = "clipbridge_prefs"
         private const val KS_PREFIX = "ks1:"
         private const val KEY_DEVICE_ID = "device_id"
@@ -232,6 +264,7 @@ object HistoryStore {
     private var db: HistoryDb? = null
     private var currentQuery: String = ""
     private var currentType: String = "all"
+    private var uiObservers: Int = 0
     private val _history = MutableStateFlow<List<HistoryItem>>(emptyList())
     private val _totalCount = MutableStateFlow(0)
 
@@ -239,12 +272,46 @@ object HistoryStore {
     val items: StateFlow<List<HistoryItem>> get() = history
     val totalCount: StateFlow<Int> = _totalCount.asStateFlow()
 
-    fun init(context: Context) {
+    fun init(context: Context, loadList: Boolean = true) {
         synchronized(lock) {
             if (db == null) {
                 db = HistoryDb(context.applicationContext)
             }
+            val database = db ?: return
+            _totalCount.value = database.count()
+            if (loadList || uiObservers > 0) {
+                _history.value = database.search(currentQuery, currentType, 60)
+            }
+        }
+    }
+
+    fun attachUi(context: Context) {
+        synchronized(lock) {
+            if (db == null) {
+                db = HistoryDb(context.applicationContext)
+            }
+            uiObservers++
             reloadLocked()
+        }
+    }
+
+    fun detachUi() {
+        synchronized(lock) {
+            if (uiObservers > 0) uiObservers--
+            if (uiObservers == 0 && db != null) {
+                // 界面退到后台后释放内存中的历史列表（SQLite 全量持久化不受任何影响）。
+                _history.value = emptyList()
+                runCatching { SQLiteDatabase.releaseMemory() }
+            }
+        }
+    }
+
+    fun releaseUiCache() {
+        synchronized(lock) {
+            if (uiObservers == 0 && db != null) {
+                _history.value = emptyList()
+            }
+            runCatching { SQLiteDatabase.releaseMemory() }
         }
     }
 
@@ -253,7 +320,10 @@ object HistoryStore {
             val database = db
             if (database != null) {
                 if (!database.insertIfNotLatestHash(item)) return
-                reloadLocked()
+                _totalCount.value = database.count()
+                if (uiObservers > 0) {
+                    _history.value = database.search(currentQuery, currentType, 60)
+                }
             } else {
                 if (buffer.firstOrNull()?.hash == item.hash) return
                 buffer.addFirst(item)
@@ -336,7 +406,7 @@ object HistoryStore {
     private fun reloadLocked() {
         val database = db ?: return
         _totalCount.value = database.count()
-        _history.value = database.search(currentQuery, currentType, 100)
+        _history.value = if (uiObservers > 0) database.search(currentQuery, currentType, 60) else emptyList()
     }
 
     private fun filterMemoryLocked(): List<HistoryItem> {
@@ -375,5 +445,16 @@ object EchoGuard {
         if (elapsed in 0..WINDOW_MS) return true
         applied.remove(hash)
         return false
+    }
+
+    fun pruneExpired() {
+        val now = System.currentTimeMillis()
+        val iterator = applied.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (now - entry.value > WINDOW_MS) {
+                iterator.remove()
+            }
+        }
     }
 }

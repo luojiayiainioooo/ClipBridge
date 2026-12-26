@@ -4,10 +4,12 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
@@ -20,6 +22,7 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.LruCache
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -67,6 +70,13 @@ import java.util.Locale
 class MainActivity : Activity() {
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    // 缩略图 LruCache（上限 4 MB，使用 RGB_565 减半内存；退后台/销毁时自动清空）。
+    private val thumbCache = object : LruCache<String, Bitmap>(4 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private var uiAttached = false
+    private var keepAliveForExternalFlow = false
 
     private var isDarkMode: Boolean = false
     private var currentFilterType: String = "all"
@@ -175,7 +185,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        HistoryStore.init(this)
+        HistoryStore.init(this, loadList = false)
         prefs = AppPrefs(this)
         writer = ClipboardWriter(this)
         settingsExpanded = !prefs.isPaired
@@ -209,8 +219,48 @@ class MainActivity : Activity() {
         refreshPrivUi()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!uiAttached) {
+            uiAttached = true
+            HistoryStore.attachUi(this)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        keepAliveForExternalFlow = false
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (uiAttached) {
+            uiAttached = false
+            HistoryStore.detachUi()
+        }
+        thumbCache.evictAll()
+        // 主界面已启用多任务隐身，配对后切回桌面时直接销毁 Activity 壳，
+        // 彻底释放 HWUI / GPU 图形缓冲区与 View 树（约 30-40 MB），后台同步服务不受影响。
+        if (!isChangingConfigurations && !keepAliveForExternalFlow && !isFinishing && prefs.isPaired) {
+            finish()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            thumbCache.evictAll()
+            HistoryStore.releaseUiCache()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        if (uiAttached) {
+            uiAttached = false
+            HistoryStore.detachUi()
+        }
+        thumbCache.evictAll()
         uiScope.cancel()
         Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
     }
@@ -578,6 +628,7 @@ class MainActivity : Activity() {
                 refreshPrivUi()
                 return@launch
             }
+            keepAliveForExternalFlow = true
             Shizuku.requestPermission(1001)
         }
     }
@@ -694,20 +745,47 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            if (item.type == "image" && item.imagePath != null && File(item.imagePath).exists()) {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(item.imagePath, bounds)
-                var sample = 1
-                while (bounds.outWidth / sample > 480 || bounds.outHeight / sample > 480) {
-                    sample *= 2
+            if (item.type == "image" && item.imagePath != null) {
+                val imgPath = item.imagePath
+                val iv = ImageView(this).apply {
+                    adjustViewBounds = true
+                    maxHeight = dp(120)
+                    tag = imgPath
                 }
-                val bmp = BitmapFactory.decodeFile(item.imagePath, BitmapFactory.Options().apply { inSampleSize = sample })
-                if (bmp != null) {
-                    row.addView(ImageView(this).apply {
-                        setImageBitmap(bmp)
-                        adjustViewBounds = true
-                        maxHeight = dp(120)
-                    })
+                row.addView(iv)
+                val cached = thumbCache.get(imgPath)
+                if (cached != null && !cached.isRecycled) {
+                    iv.setImageBitmap(cached)
+                } else {
+                    // 后台 IO 线程异步解码 RGB_565 缩略图，内存减半且不阻塞 UI 主线程。
+                    uiScope.launch {
+                        val decoded = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val f = File(imgPath)
+                                if (!f.exists()) return@runCatching null
+                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeFile(imgPath, bounds)
+                                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                                var sample = 1
+                                while (bounds.outWidth / sample > 480 || bounds.outHeight / sample > 480) {
+                                    sample *= 2
+                                }
+                                BitmapFactory.decodeFile(
+                                    imgPath,
+                                    BitmapFactory.Options().apply {
+                                        inSampleSize = sample
+                                        inPreferredConfig = Bitmap.Config.RGB_565
+                                    }
+                                )
+                            }.getOrNull()
+                        }
+                        if (decoded != null) {
+                            thumbCache.put(imgPath, decoded)
+                            if (iv.tag == imgPath && iv.isAttachedToWindow) {
+                                iv.setImageBitmap(decoded)
+                            }
+                        }
+                    }
                 }
             } else {
                 row.addView(TextView(this).apply {
@@ -759,9 +837,11 @@ class MainActivity : Activity() {
             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
         runCatching {
+            keepAliveForExternalFlow = true
             @Suppress("DEPRECATION")
             startActivityForResult(intent, REQ_PICK_FILES)
         }.onFailure {
+            keepAliveForExternalFlow = false
             toast("无法打开系统文件选择器")
         }
     }
@@ -848,11 +928,13 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
+            keepAliveForExternalFlow = true
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2001)
         }
     }
 
     private fun openBatteryUnrestricted() {
+        keepAliveForExternalFlow = true
         try {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
             if (!pm.isIgnoringBatteryOptimizations(packageName)) {
@@ -864,6 +946,7 @@ class MainActivity : Activity() {
     }
 
     private fun openXiaomiAutoStart() {
+        keepAliveForExternalFlow = true
         try {
             val intent = Intent().apply {
                 component = ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
@@ -875,6 +958,7 @@ class MainActivity : Activity() {
     }
 
     private fun openAppDetails() {
+        keepAliveForExternalFlow = true
         startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
     }
 

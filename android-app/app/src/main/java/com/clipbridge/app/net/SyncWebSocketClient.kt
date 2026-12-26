@@ -4,6 +4,7 @@ import android.util.Base64
 import com.clipbridge.app.data.CryptoUtil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -147,7 +148,8 @@ class SyncWebSocketClient {
     private val _state = MutableStateFlow(State.DISCONNECTED)
     val state: StateFlow<State> = _state.asStateFlow()
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -378,6 +380,10 @@ class SyncWebSocketClient {
         _state.value = State.DISCONNECTED
     }
 
+    fun trimIdleResources() {
+        runCatching { pinnedClient?.connectionPool?.evictAll() }
+    }
+
     private fun releaseClient(c: OkHttpClient?) {
         if (c == null) return
         runCatching { c.connectionPool.evictAll() }
@@ -429,8 +435,9 @@ class SyncWebSocketClient {
     }
 
     private companion object {
-        const val PING_INTERVAL_MS = 10_000L
-        const val SILENCE_TIMEOUT_MS = 25_000L
+        // 与 PC 端 25s Ping / 65s 读超时对齐，后台唤醒频率下降 60%。
+        const val PING_INTERVAL_MS = 25_000L
+        const val SILENCE_TIMEOUT_MS = 60_000L
         const val MAX_TEXT_BYTES = 2 * 1024 * 1024
         const val MAX_IMAGE_BYTES = 15 * 1024 * 1024
         const val MAX_IMAGE_B64_LEN = 20 * 1024 * 1024

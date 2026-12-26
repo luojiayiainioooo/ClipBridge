@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"syscall"
 	"time"
@@ -41,9 +42,13 @@ func main() {
 		return
 	}
 
-	// 收紧 Go 堆内存策略，降低常驻后台占用（不影响同步延迟与搜索性能）。
-	debug.SetGCPercent(20)
-	debug.SetMemoryLimit(12 << 20)
+	// 限制后台同步服务并发核数，显著减少常驻 OS 线程与调度栈开销；
+	// 收紧 Go 堆内存软上限，配合事件驱动内存优化器实现超低常驻占用。
+	if runtime.NumCPU() > 2 {
+		runtime.GOMAXPROCS(2)
+	}
+	debug.SetGCPercent(30)
+	debug.SetMemoryLimit(10 << 20)
 
 	// Prevent duplicate ClipBridge instances from fighting over ports 28473/28474.
 	if !*headless {
@@ -89,7 +94,16 @@ func main() {
 	}
 	echo := &history.EchoGuard{}
 
+	memTrimCh := make(chan struct{}, 1)
+	requestMemTrim := func() {
+		select {
+		case memTrimCh <- struct{}{}:
+		default:
+		}
+	}
+
 	srv := server.NewServer(store, authMgr, hist, echo, cert, fp)
+	srv.OnMemoryActivity = requestMemTrim
 	disc := discovery.NewService(store, authMgr, fp)
 
 	var clipMon *clipboard.Monitor
@@ -128,6 +142,9 @@ func main() {
 		}
 		hist.Add(item)
 		srv.BroadcastLocalClip(item)
+		if item.Type == "image" {
+			requestMemTrim()
+		}
 	})
 
 	applyItemToClipboard := func(it history.Item) {
@@ -147,6 +164,7 @@ func main() {
 		applyItemToClipboard(it)
 		srv.BroadcastLocalClip(it)
 	})
+	panel.OnWindowClosed = requestMemTrim
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -215,7 +233,7 @@ func main() {
 		<-sigCh
 		cancel()
 	}()
-	go startMemoryTrimmer(ctx)
+	go startMemoryTrimmer(ctx, memTrimCh)
 
 	if *headless {
 		<-ctx.Done()
@@ -283,7 +301,12 @@ func trimProcessMemory() {
 	}
 }
 
-func startMemoryTrimmer(ctx context.Context) {
+// startMemoryTrimmer 采用事件驱动 + 空闲低频自适应策略：
+// 1. 收到大图/文件同步或独立 UI 窗口关闭信号后，防抖 8 秒立即归还峰值内存；
+// 2. 静默空闲时仅每 10 分钟检查一次，若堆占用低于 3 MiB 则跳过 GC，避免空闲 CPU 唤醒。
+func startMemoryTrimmer(ctx context.Context, triggerCh <-chan struct{}) {
+	const idleHeapThreshold = 3 << 20
+
 	first := time.NewTimer(15 * time.Second)
 	defer first.Stop()
 	select {
@@ -292,14 +315,42 @@ func startMemoryTrimmer(ctx context.Context) {
 	case <-first.C:
 		trimProcessMemory()
 	}
-	ticker := time.NewTicker(60 * time.Second)
-	defer ticker.Stop()
+
+	var debounce *time.Timer
+	var debounceC <-chan time.Time
+	idleTicker := time.NewTicker(10 * time.Minute)
+	defer idleTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
+			if debounce != nil {
+				debounce.Stop()
+			}
 			return
-		case <-ticker.C:
+		case <-triggerCh:
+			if debounce == nil {
+				debounce = time.NewTimer(8 * time.Second)
+				debounceC = debounce.C
+			} else {
+				if !debounce.Stop() {
+					select {
+					case <-debounce.C:
+					default:
+					}
+				}
+				debounce.Reset(8 * time.Second)
+				debounceC = debounce.C
+			}
+		case <-debounceC:
+			debounceC = nil
 			trimProcessMemory()
+		case <-idleTicker.C:
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			if ms.HeapInuse >= idleHeapThreshold {
+				trimProcessMemory()
+			}
 		}
 	}
 }

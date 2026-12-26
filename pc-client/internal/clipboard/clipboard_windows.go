@@ -273,17 +273,17 @@ func (m *Monitor) Start(ctx context.Context) error {
 		}()
 	}
 
-	var msg *winMSG
+	var msg winMSG
 	for {
-		msg = &winMSG{}
-		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(msg)), 0, 0, 0)
+		msg = winMSG{}
+		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(r) <= 0 {
-			runtime.KeepAlive(msg)
+			runtime.KeepAlive(&msg)
 			break
 		}
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(msg)))
-		procDispatchMessageW.Call(uintptr(unsafe.Pointer(msg)))
-		runtime.KeepAlive(msg)
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+		runtime.KeepAlive(&msg)
 	}
 
 	m.stateMu.Lock()
@@ -453,7 +453,8 @@ func convertDIBToPNG(data []byte) ([]byte, int, int, error) {
 	}
 
 	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.DefaultCompression}
+	// 使用 BestSpeed 显著降低截图同步时的 CPU 峰值，局域网内传输无感。
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
 	if err := enc.Encode(&buf, img); err != nil {
 		return nil, 0, 0, err
 	}
@@ -486,14 +487,41 @@ func encodeImageToDIB(img image.Image) ([]byte, error) {
 	binary.LittleEndian.PutUint32(out[20:24], uint32(pixelBytes))
 
 	idx := 40
-	for y := height - 1; y >= 0; y-- {
-		for x := 0; x < width; x++ {
-			c := color.NRGBAModel.Convert(img.At(bounds.Min.X+x, bounds.Min.Y+y)).(color.NRGBA)
-			out[idx] = c.B
-			out[idx+1] = c.G
-			out[idx+2] = c.R
-			out[idx+3] = c.A
-			idx += 4
+	switch src := img.(type) {
+	case *image.NRGBA:
+		for y := height - 1; y >= 0; y-- {
+			row := (bounds.Min.Y+y-src.Rect.Min.Y)*src.Stride + (bounds.Min.X-src.Rect.Min.X)*4
+			for x := 0; x < width; x++ {
+				si := row + x*4
+				out[idx] = src.Pix[si+2]
+				out[idx+1] = src.Pix[si+1]
+				out[idx+2] = src.Pix[si]
+				out[idx+3] = src.Pix[si+3]
+				idx += 4
+			}
+		}
+	case *image.RGBA:
+		for y := height - 1; y >= 0; y-- {
+			row := (bounds.Min.Y+y-src.Rect.Min.Y)*src.Stride + (bounds.Min.X-src.Rect.Min.X)*4
+			for x := 0; x < width; x++ {
+				si := row + x*4
+				out[idx] = src.Pix[si+2]
+				out[idx+1] = src.Pix[si+1]
+				out[idx+2] = src.Pix[si]
+				out[idx+3] = src.Pix[si+3]
+				idx += 4
+			}
+		}
+	default:
+		for y := height - 1; y >= 0; y-- {
+			for x := 0; x < width; x++ {
+				c := color.NRGBAModel.Convert(img.At(bounds.Min.X+x, bounds.Min.Y+y)).(color.NRGBA)
+				out[idx] = c.B
+				out[idx+1] = c.G
+				out[idx+2] = c.R
+				out[idx+3] = c.A
+				idx += 4
+			}
 		}
 	}
 	return out, nil

@@ -26,16 +26,17 @@ import (
 )
 
 type Panel struct {
-	cfg        *config.Store
-	authMgr    *auth.Manager
-	hist       *history.Ring
-	srv        *server.Server
-	onCopyItem func(history.Item)
-	token      string
-	otkMu      sync.Mutex
-	otkMap     map[string]time.Time
-	addr       string
-	httpSrv    *http.Server
+	cfg            *config.Store
+	authMgr        *auth.Manager
+	hist           *history.Ring
+	srv            *server.Server
+	onCopyItem     func(history.Item)
+	OnWindowClosed func()
+	token          string
+	otkMu          sync.Mutex
+	otkMap         map[string]time.Time
+	addr           string
+	httpSrv        *http.Server
 }
 
 func New(cfg *config.Store, authMgr *auth.Manager, hist *history.Ring, srv *server.Server, onCopyItem func(history.Item)) *Panel {
@@ -125,7 +126,14 @@ func (p *Panel) OpenBrowser() {
 	}
 	u := fmt.Sprintf("http://%s/?otk=%s", p.addr, p.issueOneTimeKey())
 	if exe, err := os.Executable(); err == nil && exe != "" {
-		if err := exec.Command(exe, "--ui-window", u).Start(); err == nil {
+		cmd := exec.Command(exe, "--ui-window", u)
+		if err := cmd.Start(); err == nil {
+			go func() {
+				_ = cmd.Wait()
+				if p.OnWindowClosed != nil {
+					p.OnWindowClosed()
+				}
+			}()
 			return
 		}
 	}

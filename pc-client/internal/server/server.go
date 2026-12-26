@@ -11,8 +11,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,8 +24,8 @@ import (
 
 const (
 	wsReadLimit      = 22 * 1024 * 1024
-	wsReadDeadline   = 25 * time.Second
-	wsPingPeriod     = 10 * time.Second
+	wsReadDeadline   = 65 * time.Second
+	wsPingPeriod     = 25 * time.Second
 	wsWriteDeadline  = 10 * time.Second
 	maxImagePNGBytes = 15 * 1024 * 1024
 	maxPairBodyBytes = 4 * 1024
@@ -79,20 +77,21 @@ type Server struct {
 	tlsCert tls.Certificate
 	certFP  string
 
-	OnRemoteClip   func(item history.Item)
-	OnFileReceived func(rec history.FileRecord)
-	OnStatusChange func(connectedCount int, peerName string)
+	OnRemoteClip     func(item history.Item)
+	OnFileReceived   func(rec history.FileRecord)
+	OnStatusChange   func(connectedCount int, peerName string)
+	OnMemoryActivity func()
 
 	mu             sync.Mutex
 	fileMu         sync.Mutex
 	outboundMu     sync.Mutex
 	outboundOffers map[string]*outboundOffer
 	uploadSem      chan struct{}
-	pendingWS  int
-	clients    map[*wsClient]struct{}
-	httpServer *http.Server
-	stopCh     chan struct{}
-	stopOnce   sync.Once
+	pendingWS      int
+	clients        map[*wsClient]struct{}
+	httpServer     *http.Server
+	stopCh         chan struct{}
+	stopOnce       sync.Once
 }
 
 func NewServer(cfg *config.Store, authMgr *auth.Manager, hist *history.Ring, echo *history.EchoGuard, tlsCert tls.Certificate, certFP string) *Server {
@@ -106,6 +105,12 @@ func NewServer(cfg *config.Store, authMgr *auth.Manager, hist *history.Ring, ech
 		uploadSem: make(chan struct{}, 4),
 		clients:   make(map[*wsClient]struct{}),
 		stopCh:    make(chan struct{}),
+	}
+}
+
+func (s *Server) notifyMemoryActivity() {
+	if s.OnMemoryActivity != nil {
+		s.OnMemoryActivity()
 	}
 }
 
@@ -255,7 +260,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.isPairingActive() {
+	if s.authMgr == nil || !s.authMgr.IsPairingActive() {
 		http.Error(w, "pairing disabled", http.StatusForbidden)
 		return
 	}
@@ -283,14 +288,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing device id", http.StatusBadRequest)
 		return
 	}
-	if idHash == "" {
-		idHash = sha256Hex([]byte(deviceID))
-	}
 	if deviceName == "" {
 		deviceName = deviceID
 	}
 
-	key, ok := s.consumePairing(pairToken, pairCode, deviceID, deviceName)
+	key, ok := s.authMgr.ConsumePairing(pairToken, pairCode)
 	if !ok || key == "" {
 		http.Error(w, "invalid pairing", http.StatusForbidden)
 		return
@@ -339,7 +341,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Atomically reserve a connection slot to avoid concurrent upgrade races beyond 8 clients.
+	// 原子预留并发连接槽位，上限 8 台客户端。
 	s.mu.Lock()
 	if len(s.clients)+s.pendingWS >= 8 {
 		s.mu.Unlock()
@@ -433,6 +435,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWSMessage(c *wsClient, msg *WSMessage) {
 	switch msg.Type {
+	case "ping":
+		_ = c.writeJSON(WSMessage{
+			Type: "pong",
+			TS:   time.Now().Unix(),
+		})
+
 	case "clip_text":
 		if int64(len(msg.Text)) > int64(history.MaxTextBytes) {
 			return
@@ -452,7 +460,9 @@ func (s *Server) handleWSMessage(c *wsClient, msg *WSMessage) {
 				origin = c.deviceID
 			}
 		}
-		s.markApplied(hash)
+		if s.echo != nil {
+			s.echo.MarkApplied(hash)
+		}
 		item := history.Item{
 			ID:        fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d", hash, time.Now().UnixNano()))))[:16],
 			Type:      "text",
@@ -461,7 +471,9 @@ func (s *Server) handleWSMessage(c *wsClient, msg *WSMessage) {
 			Text:      msg.Text,
 			Timestamp: ts,
 		}
-		s.addHistory(item)
+		if s.hist != nil {
+			s.hist.Add(item)
+		}
 		if s.OnRemoteClip != nil {
 			s.OnRemoteClip(item)
 		}
@@ -491,7 +503,9 @@ func (s *Server) handleWSMessage(c *wsClient, msg *WSMessage) {
 				origin = c.deviceID
 			}
 		}
-		s.markApplied(hash)
+		if s.echo != nil {
+			s.echo.MarkApplied(hash)
+		}
 		item := history.Item{
 			ID:        fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d", hash, time.Now().UnixNano()))))[:16],
 			Type:      "image",
@@ -502,11 +516,14 @@ func (s *Server) handleWSMessage(c *wsClient, msg *WSMessage) {
 			Height:    h,
 			Timestamp: ts,
 		}
-		s.addHistory(item)
+		if s.hist != nil {
+			s.hist.Add(item)
+		}
 		if s.OnRemoteClip != nil {
 			s.OnRemoteClip(item)
 		}
 		s.sendAck(c, msg.ID, hash)
+		s.notifyMemoryActivity()
 	}
 }
 
@@ -524,40 +541,39 @@ func (s *Server) BroadcastLocalClip(item history.Item) {
 		return
 	}
 
-	v := reflect.ValueOf(item)
-	typ := fieldString(v, "Type", "Kind")
-	text := fieldString(v, "Text")
-	img := fieldBytes(v, "ImagePNG", "PNG", "Image", "Data")
+	s.mu.Lock()
+	if len(s.clients) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	clients := make([]*wsClient, 0, len(s.clients))
+	for c := range s.clients {
+		clients = append(clients, c)
+	}
+	s.mu.Unlock()
 
 	msg := WSMessage{
-		ID:     fieldString(v, "ID", "Id"),
-		Hash:   fieldString(v, "Hash"),
-		Origin: fieldString(v, "Origin", "Source"),
-		Width:  fieldInt(v, "Width"),
-		Height: fieldInt(v, "Height"),
-		TS:     fieldInt64(v, "TS", "Timestamp", "Time"),
+		ID:     item.ID,
+		Hash:   item.Hash,
+		Origin: item.Origin,
+		Width:  item.Width,
+		Height: item.Height,
+		TS:     item.Timestamp,
 	}
 
-	isImage := strings.Contains(strings.ToLower(typ), "image") || len(img) > 0
+	isImage := strings.EqualFold(item.Type, "image") || len(item.ImagePNG) > 0
 	if isImage {
-		if len(img) == 0 {
-			if b64 := fieldString(v, "DataB64", "Data"); b64 != "" {
-				if decoded, err := decodeBase64(b64); err == nil {
-					img = decoded
-				}
-			}
-		}
 		msg.Type = "clip_image"
 		msg.Mime = "image/png"
-		msg.DataB64 = base64.StdEncoding.EncodeToString(img)
+		msg.DataB64 = base64.StdEncoding.EncodeToString(item.ImagePNG)
 		if msg.Hash == "" {
-			msg.Hash = sha256Hex(img)
+			msg.Hash = sha256Hex(item.ImagePNG)
 		}
 	} else {
 		msg.Type = "clip_text"
-		msg.Text = text
+		msg.Text = item.Text
 		if msg.Hash == "" {
-			msg.Hash = sha256Hex([]byte(text))
+			msg.Hash = sha256Hex([]byte(item.Text))
 		}
 	}
 
@@ -568,44 +584,40 @@ func (s *Server) BroadcastLocalClip(item history.Item) {
 		msg.ID = msg.Hash
 	}
 
-	s.mu.Lock()
-	clients := make([]*wsClient, 0, len(s.clients))
-	for c := range s.clients {
-		clients = append(clients, c)
+	// 预先序列化一次，多设备广播共享字节流，避免重复 JSON/Base64 分配。
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return
 	}
-	s.mu.Unlock()
-
 	for _, c := range clients {
-		if err := c.writeJSON(msg); err != nil {
+		c.writeMu.Lock()
+		_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteDeadline))
+		writeErr := c.conn.WriteMessage(websocket.TextMessage, data)
+		c.writeMu.Unlock()
+		if writeErr != nil {
 			_ = c.conn.Close()
 		}
 	}
 }
 
-func (s *Server) configSnapshot() reflect.Value {
-	if s.cfg == nil {
-		return reflect.Value{}
-	}
-	if out, ok := callMethod(s.cfg, []string{"Get"}); ok && len(out) > 0 {
-		return out[0]
-	}
-	return reflect.ValueOf(s.cfg)
-}
-
 func (s *Server) pcName() string {
-	snap := s.configSnapshot()
-	name := fieldString(snap, "PCName", "Name")
+	if s.cfg == nil {
+		return "ClipBridge"
+	}
+	name := s.cfg.Get().PCName
 	if name == "" {
-		name = "ClipBridge"
+		return "ClipBridge"
 	}
 	return name
 }
 
 func (s *Server) wsPort() int {
-	snap := s.configSnapshot()
-	port := fieldInt(snap, "WSPort", "Port")
+	if s.cfg == nil {
+		return 28474
+	}
+	port := s.cfg.Get().WSPort
 	if port == 0 {
-		port = 8443
+		return 28474
 	}
 	return port
 }
@@ -614,275 +626,7 @@ func (s *Server) isPaused() bool {
 	if s.cfg == nil {
 		return false
 	}
-	if out, ok := callMethod(s.cfg, []string{"IsPaused"}); ok {
-		return resultBool(out)
-	}
-	snap := s.configSnapshot()
-	if f, ok := fieldByNames(snap, "Paused", "IsPaused"); ok {
-		f = derefValue(f)
-		if f.IsValid() && f.Kind() == reflect.Bool {
-			return f.Bool()
-		}
-	}
-	return false
-}
-
-func (s *Server) isPairingActive() bool {
-	if s.authMgr == nil {
-		return false
-	}
-	if out, ok := callMethod(s.authMgr, []string{"IsPairingActive", "PairingActive"}); ok {
-		return resultBool(out)
-	}
-	if f, ok := fieldByNames(reflect.ValueOf(s.authMgr), "PairingActive", "Active"); ok {
-		f = derefValue(f)
-		if f.IsValid() && f.Kind() == reflect.Bool {
-			return f.Bool()
-		}
-	}
-	return false
-}
-
-func (s *Server) consumePairing(token, code, deviceID, deviceName string) (string, bool) {
-	if s.authMgr == nil {
-		return "", false
-	}
-	candidates := [][]interface{}{
-		{token, code},
-		{token, code, deviceID},
-		{deviceID, token, code},
-		{token, code, deviceID, deviceName},
-	}
-	for _, args := range candidates {
-		out, ok := callMethod(s.authMgr, []string{"ConsumePairing"}, args...)
-		if !ok {
-			continue
-		}
-		return parsePairOutput(out)
-	}
-	return "", false
-}
-
-func (s *Server) getPairedDevice(devID string) (reflect.Value, bool) {
-	if s.cfg == nil {
-		return reflect.Value{}, false
-	}
-	names := []string{"GetPairedDevice", "GetDevice", "FindDeviceByID", "FindDevice", "LookupDevice", "GetPaired"}
-	for _, name := range names {
-		m, ok := methodByName(s.cfg, name)
-		if !ok {
-			continue
-		}
-		mt := m.Type()
-		if mt.NumIn() != 1 {
-			continue
-		}
-		arg, ok := convertArg(devID, mt.In(0))
-		if !ok {
-			continue
-		}
-		out := m.Call([]reflect.Value{arg})
-		if len(out) == 0 {
-			return reflect.Value{}, false
-		}
-		okFlag := true
-		if len(out) > 1 {
-			okFlag = resultSuccess(out[1:])
-		}
-		if !okFlag || isZeroOrNil(out[0]) {
-			return reflect.Value{}, false
-		}
-		return out[0], true
-	}
-
-	snap := s.configSnapshot()
-	for _, fname := range []string{"PairedDevices", "Devices"} {
-		f, ok := fieldByNames(snap, fname)
-		if !ok {
-			continue
-		}
-		f = derefValue(f)
-		if !f.IsValid() || f.Kind() != reflect.Slice {
-			continue
-		}
-		for i := 0; i < f.Len(); i++ {
-			e := f.Index(i)
-			if fieldString(e, "DeviceID", "ID", "DeviceId") == devID {
-				return e, true
-			}
-		}
-	}
-	return reflect.Value{}, false
-}
-
-func (s *Server) verifyWSAuth(devID, tsStr, nonce, sig string, dev reflect.Value) bool {
-	if s.authMgr == nil {
-		return false
-	}
-	sharedKey := fieldString(dev, "SharedKey", "Key", "Secret")
-	tsInt, _ := strconv.ParseInt(tsStr, 10, 64)
-
-	candidates := [][]interface{}{
-		{devID, tsStr, nonce, sig, sharedKey},
-		{devID, tsInt, nonce, sig, sharedKey},
-		{devID, tsStr, nonce, sig, dev},
-		{devID, tsInt, nonce, sig, dev},
-		{devID, nonce, tsStr, sig, sharedKey},
-		{devID, nonce, tsInt, sig, sharedKey},
-		{devID, tsStr, nonce, sig},
-		{devID, tsInt, nonce, sig},
-		{tsStr, nonce, sig, sharedKey},
-		{tsInt, nonce, sig, sharedKey},
-		{sharedKey, devID, tsStr, nonce, sig},
-		{sharedKey, devID, tsInt, nonce, sig},
-		{dev, devID, tsStr, nonce, sig},
-		{dev, tsStr, nonce, sig},
-	}
-
-	for _, args := range candidates {
-		out, ok := callMethod(s.authMgr, []string{"VerifyWSAuth"}, args...)
-		if !ok {
-			continue
-		}
-		return resultSuccess(out)
-	}
-	return false
-}
-
-func (s *Server) savePairedDevice(devID, name, idHash, key string) {
-	if s.cfg == nil {
-		return
-	}
-	now := time.Now().Unix()
-	names := []string{
-		"AddPairedDevice", "SavePairedDevice", "PutPairedDevice",
-		"UpsertPairedDevice", "PairDevice", "AddDevice", "SaveDevice",
-	}
-
-	for _, name := range names {
-		m, ok := methodByName(s.cfg, name)
-		if !ok {
-			continue
-		}
-		mt := m.Type()
-
-		if mt.NumIn() == 1 {
-			if dv, ok := buildDeviceValue(mt.In(0), devID, name, idHash, key, now); ok {
-				m.Call([]reflect.Value{dv})
-				s.trySaveConfig()
-				return
-			}
-		}
-
-		seqs := [][]interface{}{
-			{devID, name, idHash, key, now},
-			{devID, idHash, key, name, now},
-			{devID, name, key, idHash, now},
-			{devID, key},
-			{devID, name, key},
-		}
-		for _, seq := range seqs {
-			if len(seq) != mt.NumIn() {
-				continue
-			}
-			in := make([]reflect.Value, len(seq))
-			good := true
-			for i, a := range seq {
-				cv, ok := convertArg(a, mt.In(i))
-				if !ok {
-					good = false
-					break
-				}
-				in[i] = cv
-			}
-			if good {
-				m.Call(in)
-				s.trySaveConfig()
-				return
-			}
-		}
-	}
-
-	s.appendDeviceToSlice(devID, name, idHash, key, now)
-	s.trySaveConfig()
-}
-
-func (s *Server) trySaveConfig() {
-	if s.cfg == nil {
-		return
-	}
-	_, _ = callMethod(s.cfg, []string{"Save", "Persist", "Flush", "Write"})
-}
-
-func (s *Server) appendDeviceToSlice(devID, name, idHash, key string, now int64) {
-	rv := reflect.ValueOf(s.cfg)
-	if rv.Kind() != reflect.Ptr || rv.IsNil() {
-		return
-	}
-	elem := rv.Elem()
-	if elem.Kind() != reflect.Struct {
-		return
-	}
-
-	for _, fname := range []string{"PairedDevices", "Devices"} {
-		f := elem.FieldByName(fname)
-		if !f.IsValid() || !f.CanSet() || f.Kind() != reflect.Slice {
-			continue
-		}
-		et := f.Type().Elem()
-		if et.Kind() == reflect.Ptr {
-			if et.Elem().Kind() != reflect.Struct {
-				continue
-			}
-			nv := reflect.New(et.Elem())
-			setDeviceFields(nv.Elem(), devID, name, idHash, key, now)
-			f.Set(reflect.Append(f, nv))
-			return
-		}
-		if et.Kind() == reflect.Struct {
-			nv := reflect.New(et).Elem()
-			setDeviceFields(nv, devID, name, idHash, key, now)
-			f.Set(reflect.Append(f, nv))
-			return
-		}
-	}
-}
-
-func (s *Server) markApplied(hash string) {
-	if s.echo == nil || hash == "" {
-		return
-	}
-	for _, name := range []string{"MarkApplied", "Mark", "Record", "Add"} {
-		if _, ok := callMethod(s.echo, []string{name}, hash); ok {
-			return
-		}
-	}
-}
-
-func (s *Server) addHistory(item history.Item) {
-	if s.hist == nil {
-		return
-	}
-	for _, name := range []string{"Add", "Push", "Append", "Insert", "Put"} {
-		if _, ok := callMethod(s.hist, []string{name}, item); ok {
-			return
-		}
-	}
-}
-
-func makeHistoryItem(typ, text string, img []byte, width, height int, hash, origin string, ts int64) history.Item {
-	var item history.Item
-	v := reflect.ValueOf(&item).Elem()
-
-	setField(v, []string{"Type"}, typ)
-	setField(v, []string{"Text"}, text)
-	setField(v, []string{"ImagePNG", "PNG", "Image", "Data"}, img)
-	setField(v, []string{"Width"}, width)
-	setField(v, []string{"Height"}, height)
-	setField(v, []string{"Hash"}, hash)
-	setField(v, []string{"Origin", "Source"}, origin)
-	setField(v, []string{"TS", "Timestamp", "Time"}, ts)
-	return item
+	return s.cfg.IsPaused()
 }
 
 func decodeBase64(s string) ([]byte, error) {
@@ -899,23 +643,6 @@ func decodeBase64(s string) ([]byte, error) {
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
-}
-
-func validatePNG(raw []byte) bool {
-	fn := reflect.ValueOf(history.ValidatePNG)
-	if !fn.IsValid() || fn.Kind() != reflect.Func {
-		return false
-	}
-	ft := fn.Type()
-	if ft.NumIn() != 1 {
-		return false
-	}
-	arg, ok := convertArg(raw, ft.In(0))
-	if !ok {
-		return false
-	}
-	out := fn.Call([]reflect.Value{arg})
-	return resultSuccess(out)
 }
 
 func getJSONString(m map[string]json.RawMessage, keys ...string) string {
@@ -940,447 +667,4 @@ func rawJSONToString(raw json.RawMessage) string {
 		return s
 	}
 	return strings.Trim(string(raw), "\"")
-}
-
-var errorType = reflect.TypeOf((*error)(nil)).Elem()
-
-func callMethod(obj interface{}, names []string, args ...interface{}) ([]reflect.Value, bool) {
-	for _, name := range names {
-		m, ok := methodByName(obj, name)
-		if !ok {
-			continue
-		}
-		mt := m.Type()
-		if mt.NumIn() != len(args) {
-			continue
-		}
-		in := make([]reflect.Value, len(args))
-		good := true
-		for i, a := range args {
-			cv, ok := convertArg(a, mt.In(i))
-			if !ok {
-				good = false
-				break
-			}
-			in[i] = cv
-		}
-		if !good {
-			continue
-		}
-		return m.Call(in), true
-	}
-	return nil, false
-}
-
-func methodByName(obj interface{}, name string) (reflect.Value, bool) {
-	if obj == nil {
-		return reflect.Value{}, false
-	}
-	rv := reflect.ValueOf(obj)
-	if !rv.IsValid() {
-		return reflect.Value{}, false
-	}
-	m := rv.MethodByName(name)
-	if m.IsValid() {
-		return m, true
-	}
-	return reflect.Value{}, false
-}
-
-func convertArg(a interface{}, t reflect.Type) (reflect.Value, bool) {
-	if a == nil {
-		return reflect.Zero(t), true
-	}
-
-	var rv reflect.Value
-	if av, ok := a.(reflect.Value); ok {
-		rv = av
-		if !rv.IsValid() {
-			return reflect.Zero(t), true
-		}
-	} else {
-		rv = reflect.ValueOf(a)
-	}
-
-	if rv.Kind() == reflect.Interface && !rv.IsNil() {
-		rv = rv.Elem()
-	}
-
-	if rv.Type().AssignableTo(t) {
-		return rv, true
-	}
-	if rv.Kind() == reflect.Ptr && !rv.IsNil() && rv.Elem().Type().AssignableTo(t) {
-		return rv.Elem(), true
-	}
-	if t.Kind() == reflect.Ptr && rv.Type().AssignableTo(t.Elem()) {
-		p := reflect.New(t.Elem())
-		p.Elem().Set(rv)
-		return p, true
-	}
-	if t.Kind() == reflect.Interface && t.NumMethod() == 0 {
-		return rv, true
-	}
-	if t.Kind() == reflect.Interface && rv.Type().Implements(t) {
-		return rv, true
-	}
-
-	if t.Kind() == reflect.String && rv.Kind() != reflect.String {
-		if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
-			return reflect.ValueOf(string(rv.Bytes())).Convert(t), true
-		}
-		return reflect.Value{}, false
-	}
-
-	if rv.Type().ConvertibleTo(t) {
-		return rv.Convert(t), true
-	}
-
-	return reflect.Value{}, false
-}
-
-func resultSuccess(out []reflect.Value) bool {
-	ok := true
-	for _, r := range out {
-		if !r.IsValid() {
-			continue
-		}
-		if isErrorValue(r) {
-			if !isNilValue(r) {
-				return false
-			}
-			continue
-		}
-		if r.Kind() == reflect.Bool {
-			ok = ok && r.Bool()
-		}
-	}
-	return ok
-}
-
-func resultBool(out []reflect.Value) bool {
-	for _, r := range out {
-		if !r.IsValid() {
-			continue
-		}
-		if isErrorValue(r) {
-			if !isNilValue(r) {
-				return false
-			}
-			continue
-		}
-		if r.Kind() == reflect.Bool {
-			return r.Bool()
-		}
-	}
-	return false
-}
-
-func parsePairOutput(out []reflect.Value) (string, bool) {
-	key := ""
-	ok := true
-	for _, r := range out {
-		if !r.IsValid() {
-			continue
-		}
-		if isErrorValue(r) {
-			if !isNilValue(r) {
-				return "", false
-			}
-			continue
-		}
-		if r.Kind() == reflect.Bool {
-			if !r.Bool() {
-				ok = false
-			}
-			continue
-		}
-		if r.Kind() == reflect.String {
-			if key == "" {
-				key = r.String()
-			}
-			continue
-		}
-		if r.Kind() == reflect.Slice && r.Type().Elem().Kind() == reflect.Uint8 {
-			if key == "" {
-				key = string(r.Bytes())
-			}
-			continue
-		}
-		base := derefValue(r)
-		if base.IsValid() && base.Kind() == reflect.Struct {
-			if f, found := fieldByNames(base, "SharedKey", "Key", "Secret"); found {
-				if s := valueToString(f); s != "" {
-					key = s
-				}
-			}
-		}
-	}
-	if key == "" {
-		ok = false
-	}
-	return key, ok
-}
-
-func isErrorValue(r reflect.Value) bool {
-	if !r.IsValid() {
-		return false
-	}
-	t := r.Type()
-	if t.Implements(errorType) {
-		return true
-	}
-	if t.Kind() == reflect.Ptr && t.Elem().Implements(errorType) {
-		return true
-	}
-	return false
-}
-
-func isNilValue(r reflect.Value) bool {
-	if !r.IsValid() {
-		return true
-	}
-	switch r.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
-		return r.IsNil()
-	}
-	return false
-}
-
-func isZeroOrNil(v reflect.Value) bool {
-	if !v.IsValid() {
-		return true
-	}
-	for v.Kind() == reflect.Interface && !v.IsNil() {
-		v = v.Elem()
-	}
-	switch v.Kind() {
-	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
-		return v.IsNil()
-	}
-	return false
-}
-
-func derefValue(v reflect.Value) reflect.Value {
-	for v.IsValid() && (v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface) {
-		if v.IsNil() {
-			return reflect.Value{}
-		}
-		v = v.Elem()
-	}
-	return v
-}
-
-func fieldByNames(v reflect.Value, names ...string) (reflect.Value, bool) {
-	v = derefValue(v)
-	if !v.IsValid() || v.Kind() != reflect.Struct {
-		return reflect.Value{}, false
-	}
-	for _, name := range names {
-		f := v.FieldByName(name)
-		if f.IsValid() && f.CanInterface() {
-			return f, true
-		}
-	}
-	t := v.Type()
-	for _, name := range names {
-		for i := 0; i < t.NumField(); i++ {
-			sf := t.Field(i)
-			if strings.EqualFold(sf.Name, name) && v.Field(i).CanInterface() {
-				return v.Field(i), true
-			}
-		}
-	}
-	return reflect.Value{}, false
-}
-
-func fieldString(v reflect.Value, names ...string) string {
-	f, ok := fieldByNames(v, names...)
-	if !ok {
-		return ""
-	}
-	return valueToString(f)
-}
-
-func valueToString(v reflect.Value) string {
-	v = derefValue(v)
-	if !v.IsValid() {
-		return ""
-	}
-	switch v.Kind() {
-	case reflect.String:
-		return v.String()
-	case reflect.Slice:
-		if v.Type().Elem().Kind() == reflect.Uint8 {
-			return string(v.Bytes())
-		}
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(v.Int(), 10)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return strconv.FormatUint(v.Uint(), 10)
-	case reflect.Float32, reflect.Float64:
-		return strconv.FormatFloat(v.Float(), 'f', -1, 64)
-	case reflect.Bool:
-		return strconv.FormatBool(v.Bool())
-	}
-	return ""
-}
-
-func fieldInt(v reflect.Value, names ...string) int {
-	f, ok := fieldByNames(v, names...)
-	if !ok {
-		return 0
-	}
-	f = derefValue(f)
-	if !f.IsValid() {
-		return 0
-	}
-	switch f.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return int(f.Int())
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return int(f.Uint())
-	case reflect.Float32, reflect.Float64:
-		return int(f.Float())
-	case reflect.String:
-		n, _ := strconv.Atoi(f.String())
-		return n
-	}
-	return 0
-}
-
-func fieldInt64(v reflect.Value, names ...string) int64 {
-	f, ok := fieldByNames(v, names...)
-	if !ok {
-		return 0
-	}
-	f = derefValue(f)
-	if !f.IsValid() {
-		return 0
-	}
-	switch f.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return f.Int()
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return int64(f.Uint())
-	case reflect.Float32, reflect.Float64:
-		return int64(f.Float())
-	case reflect.String:
-		n, _ := strconv.ParseInt(f.String(), 10, 64)
-		return n
-	}
-	return 0
-}
-
-func fieldBytes(v reflect.Value, names ...string) []byte {
-	f, ok := fieldByNames(v, names...)
-	if !ok {
-		return nil
-	}
-	f = derefValue(f)
-	if !f.IsValid() {
-		return nil
-	}
-	switch f.Kind() {
-	case reflect.Slice:
-		if f.Type().Elem().Kind() == reflect.Uint8 {
-			b := make([]byte, f.Len())
-			reflect.Copy(reflect.ValueOf(b), f)
-			return b
-		}
-	case reflect.Array:
-		if f.Type().Elem().Kind() == reflect.Uint8 {
-			b := make([]byte, f.Len())
-			for i := 0; i < f.Len(); i++ {
-				b[i] = byte(f.Index(i).Uint())
-			}
-			return b
-		}
-	case reflect.String:
-		return []byte(f.String())
-	}
-	return nil
-}
-
-func setField(structVal reflect.Value, names []string, val interface{}) {
-	if !structVal.IsValid() || structVal.Kind() != reflect.Struct {
-		return
-	}
-	for _, name := range names {
-		f := structVal.FieldByName(name)
-		if !f.IsValid() || !f.CanSet() {
-			continue
-		}
-		if cv, ok := convertToField(val, f.Type()); ok {
-			f.Set(cv)
-		}
-		return
-	}
-
-	t := structVal.Type()
-	for _, name := range names {
-		for i := 0; i < t.NumField(); i++ {
-			sf := t.Field(i)
-			if strings.EqualFold(sf.Name, name) {
-				f := structVal.Field(i)
-				if f.CanSet() {
-					if cv, ok := convertToField(val, f.Type()); ok {
-						f.Set(cv)
-					}
-				}
-				return
-			}
-		}
-	}
-}
-
-func convertToField(val interface{}, t reflect.Type) (reflect.Value, bool) {
-	if t == reflect.TypeOf(time.Time{}) {
-		if n, ok := val.(int64); ok {
-			return reflect.ValueOf(time.Unix(n, 0)), true
-		}
-		if rv, ok := val.(reflect.Value); ok && rv.IsValid() {
-			if rv.Kind() == reflect.Int64 {
-				return reflect.ValueOf(time.Unix(rv.Int(), 0)), true
-			}
-		}
-	}
-	return convertArg(val, t)
-}
-
-func setDeviceFields(v reflect.Value, devID, name, idHash, key string, now int64) {
-	setField(v, []string{"DeviceID", "ID", "DeviceId", "Id"}, devID)
-	setField(v, []string{"DeviceName", "Name"}, name)
-	setField(v, []string{"IDHash", "DeviceIDHash", "IdHash"}, idHash)
-	setField(v, []string{"SharedKey", "Key", "Secret"}, key)
-	setField(v, []string{"PairedAt", "Paired", "CreatedAt", "Timestamp"}, now)
-}
-
-func buildDeviceValue(t reflect.Type, devID, name, idHash, key string, now int64) (reflect.Value, bool) {
-	if t.Kind() == reflect.Interface && t.NumMethod() == 0 {
-		m := map[string]interface{}{
-			"device_id":   devID,
-			"device_name": name,
-			"id_hash":     idHash,
-			"shared_key":  key,
-			"paired_at":   now,
-		}
-		return reflect.ValueOf(m), true
-	}
-
-	ptr := false
-	base := t
-	if t.Kind() == reflect.Ptr {
-		ptr = true
-		base = t.Elem()
-	}
-	if base.Kind() != reflect.Struct {
-		return reflect.Value{}, false
-	}
-
-	v := reflect.New(base).Elem()
-	setDeviceFields(v, devID, name, idHash, key, now)
-	if ptr {
-		return v.Addr(), true
-	}
-	return v, true
 }

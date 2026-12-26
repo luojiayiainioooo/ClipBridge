@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -36,6 +37,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -86,7 +88,8 @@ class SyncForegroundService : Service() {
     private lateinit var discoverer: LanDiscoverer
     private val wsClient = SyncWebSocketClient()
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
     private var connectLoopJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -97,7 +100,8 @@ class SyncForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        HistoryStore.init(this)
+        // 纯后台拉起时不把历史记录载入内存，仅在打开 MainActivity 时按需加载。
+        HistoryStore.init(this, loadList = false)
         prefs = AppPrefs(this)
         writer = ClipboardWriter(this)
         discoverer = LanDiscoverer(this)
@@ -185,6 +189,24 @@ class SyncForegroundService : Service() {
             WifiWakeScheduler.scheduleWifiWakeJob(this, 3_000L)
         }
         stopSelf(startId)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            performMemoryOptimization()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        performMemoryOptimization()
+    }
+
+    private fun performMemoryOptimization() {
+        HistoryStore.releaseUiCache()
+        EchoGuard.pruneExpired()
+        wsClient.trimIdleResources()
     }
 
     override fun onDestroy() {
@@ -307,10 +329,8 @@ class SyncForegroundService : Service() {
 
                 if (connected) {
                     backoffMs = 1000L
-                    // Wait while connected
-                    while (isActive && wsClient.state.value == SyncWebSocketClient.State.CONNECTED) {
-                        delay(1500L)
-                    }
+                    // 纯事件挂起等待断线，彻底消除原先每 1.5 秒一次的无意义轮询唤醒。
+                    wsClient.state.first { it != SyncWebSocketClient.State.CONNECTED }
                 } else {
                     delay(backoffMs)
                     backoffMs = (backoffMs * 2).coerceAtMost(15000L)

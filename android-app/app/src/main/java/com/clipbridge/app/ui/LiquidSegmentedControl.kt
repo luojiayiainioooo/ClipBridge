@@ -76,6 +76,13 @@ class LiquidSegmentedControl(
         textSize = 13f * resources.displayMetrics.scaledDensity
     }
 
+    // 缓存绘制阶段 Shader 键，静止重绘时 0 对象分配。
+    private var lastShaderSig = 0L
+    private var lastStaticShaderDark = false
+    private var lastStaticTop = Float.NaN
+    private var lastStaticBottom = Float.NaN
+    private var lastStaticEnergyBits = -1
+
     init {
         isClickable = true
         setDarkMode(false)
@@ -141,21 +148,42 @@ class LiquidSegmentedControl(
         thumbRect.set(cx - drawW / 2f, cy - drawH / 2f, cx + drawW / 2f, cy + drawH / 2f)
         val tr = drawH / 2f
 
-        // 3. 液态玻璃主体渐变 + 顶部折射亮边
-        thumbPaint.shader = LinearGradient(
-            thumbRect.left, thumbRect.top, thumbRect.left, thumbRect.bottom,
-            if (darkMode) intArrayOf(
-                Color.argb(92, 255, 255, 255),
-                Color.argb(38, 255, 255, 255),
-                Color.argb(62, 255, 255, 255)
-            ) else intArrayOf(
-                Color.argb(235, 255, 255, 255),
-                Color.argb(150, 255, 255, 255),
-                Color.argb(195, 255, 255, 255)
-            ),
-            floatArrayOf(0f, 0.56f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        // 3. 液态玻璃主体渐变 + 顶部折射亮边（仅在几何或主题变化时重建 Shader）
+        val energyBits = (lightEnergy * 100f).toInt()
+        if (thumbPaint.shader == null || lastStaticShaderDark != darkMode ||
+            lastStaticTop != thumbRect.top || lastStaticBottom != thumbRect.bottom || lastStaticEnergyBits != energyBits
+        ) {
+            lastStaticShaderDark = darkMode
+            lastStaticTop = thumbRect.top
+            lastStaticBottom = thumbRect.bottom
+            lastStaticEnergyBits = energyBits
+            thumbPaint.shader = LinearGradient(
+                thumbRect.left, thumbRect.top, thumbRect.left, thumbRect.bottom,
+                if (darkMode) intArrayOf(
+                    Color.argb(92, 255, 255, 255),
+                    Color.argb(38, 255, 255, 255),
+                    Color.argb(62, 255, 255, 255)
+                ) else intArrayOf(
+                    Color.argb(235, 255, 255, 255),
+                    Color.argb(150, 255, 255, 255),
+                    Color.argb(195, 255, 255, 255)
+                ),
+                floatArrayOf(0f, 0.56f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            thumbRimPaint.shader = LinearGradient(
+                thumbRect.left, thumbRect.top, thumbRect.left, thumbRect.bottom,
+                if (darkMode) intArrayOf(
+                    Color.argb((125 + lightEnergy * 90).toInt().coerceAtMost(255), 255, 255, 255),
+                    Color.argb((55 + lightEnergy * 85).toInt().coerceAtMost(255), 100, 190, 255)
+                ) else intArrayOf(
+                    Color.argb(245, 255, 255, 255),
+                    Color.argb((70 + lightEnergy * 90).toInt().coerceAtMost(255), 0, 122, 255)
+                ),
+                null,
+                Shader.TileMode.CLAMP
+            )
+        }
         canvas.drawRoundRect(thumbRect, tr, tr, thumbPaint)
 
         // 4. 裁剪滑块内部，渲染拖动实时玻璃棱镜曲射光线 + 弧面焦散
@@ -164,50 +192,46 @@ class LiquidSegmentedControl(
         clipPath.addRoundRect(thumbRect, tr, tr, Path.Direction.CW)
         canvas.clipPath(clipPath)
 
-        val bandShiftPx = refractShift * drawW * 0.45f
-        val tiltDx = refractTilt * drawH * 0.03f
-        val alphaMain = ((0.26f + lightEnergy * 0.72f) * (if (darkMode) 170 else 235)).toInt().coerceIn(0, 255)
-        val alphaTint = ((0.18f + lightEnergy * 0.68f) * (if (darkMode) 140 else 135)).toInt().coerceIn(0, 255)
-        refractPaint.shader = LinearGradient(
-            thumbRect.left + bandShiftPx - tiltDx, thumbRect.top,
-            thumbRect.right + bandShiftPx + tiltDx, thumbRect.bottom,
-            intArrayOf(
-                Color.TRANSPARENT,
-                Color.argb(alphaTint, 110, 208, 255),
-                Color.argb(alphaMain, 255, 255, 255),
-                Color.argb(alphaTint, 196, 162, 255),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0.16f, 0.38f, 0.50f, 0.62f, 0.84f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(thumbRect, refractPaint)
+        val dynSig = (cx.toInt().toLong() shl 32) xor
+            (drawW.toInt().toLong() shl 20) xor
+            ((refractShift * 100f).toInt().toLong() shl 10) xor
+            energyBits.toLong() xor
+            (if (darkMode) 1L else 0L)
+        if (refractPaint.shader == null || causticPaint.shader == null || dynSig != lastShaderSig) {
+            lastShaderSig = dynSig
+            val bandShiftPx = refractShift * drawW * 0.45f
+            val tiltDx = refractTilt * drawH * 0.03f
+            val alphaMain = ((0.26f + lightEnergy * 0.72f) * (if (darkMode) 170 else 235)).toInt().coerceIn(0, 255)
+            val alphaTint = ((0.18f + lightEnergy * 0.68f) * (if (darkMode) 140 else 135)).toInt().coerceIn(0, 255)
+            refractPaint.shader = LinearGradient(
+                thumbRect.left + bandShiftPx - tiltDx, thumbRect.top,
+                thumbRect.right + bandShiftPx + tiltDx, thumbRect.bottom,
+                intArrayOf(
+                    Color.TRANSPARENT,
+                    Color.argb(alphaTint, 110, 208, 255),
+                    Color.argb(alphaMain, 255, 255, 255),
+                    Color.argb(alphaTint, 196, 162, 255),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0.16f, 0.38f, 0.50f, 0.62f, 0.84f),
+                Shader.TileMode.CLAMP
+            )
 
-        val causticX = cx + causticOffset * drawW * 0.35f
-        val causticY = thumbRect.top + drawH * 0.18f
-        val causticAlpha = ((0.38f + lightEnergy * 0.58f) * (if (darkMode) 130 else 210)).toInt().coerceIn(0, 255)
-        causticPaint.shader = RadialGradient(
-            causticX, causticY, max(12f, drawW * 0.55f),
-            Color.argb(causticAlpha, 255, 255, 255),
-            Color.TRANSPARENT,
-            Shader.TileMode.CLAMP
-        )
+            val causticX = cx + causticOffset * drawW * 0.35f
+            val causticY = thumbRect.top + drawH * 0.18f
+            val causticAlpha = ((0.38f + lightEnergy * 0.58f) * (if (darkMode) 130 else 210)).toInt().coerceIn(0, 255)
+            causticPaint.shader = RadialGradient(
+                causticX, causticY, max(12f, drawW * 0.55f),
+                Color.argb(causticAlpha, 255, 255, 255),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(thumbRect, refractPaint)
         canvas.drawRect(thumbRect, causticPaint)
         canvas.restore()
 
         // 5. 滑块折射外描边（拖动时发蓝白微光）
-        thumbRimPaint.shader = LinearGradient(
-            thumbRect.left, thumbRect.top, thumbRect.left, thumbRect.bottom,
-            if (darkMode) intArrayOf(
-                Color.argb((125 + lightEnergy * 90).toInt().coerceAtMost(255), 255, 255, 255),
-                Color.argb((55 + lightEnergy * 85).toInt().coerceAtMost(255), 100, 190, 255)
-            ) else intArrayOf(
-                Color.argb(245, 255, 255, 255),
-                Color.argb((70 + lightEnergy * 90).toInt().coerceAtMost(255), 0, 122, 255)
-            ),
-            null,
-            Shader.TileMode.CLAMP
-        )
         canvas.drawRoundRect(thumbRect, tr, tr, thumbRimPaint)
 
         // 6. 分段文字

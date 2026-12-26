@@ -19,6 +19,7 @@ import (
 
 const (
 	MaxItems      = 30
+	HotCacheItems = 200
 	MaxTextBytes  = 2 * 1024 * 1024
 	MaxImageBytes = 15 * 1024 * 1024
 	MaxImageDim   = 8192
@@ -136,14 +137,16 @@ func (g *EchoGuard) pruneLocked(now time.Time) {
 }
 
 // Ring is a thread-safe, newest-first history store.
-// When unlimited is true, all items are retained and persisted to disk.
+// When unlimited is true, all items are persisted to disk while RAM holds only
+// the newest HotCacheItems entries so long-term memory stays bounded.
 type Ring struct {
-	mu        sync.RWMutex
-	max       int
-	unlimited bool
-	dir       string
-	items     []Item
-	files     []FileRecord
+	mu         sync.RWMutex
+	max        int
+	unlimited  bool
+	dir        string
+	totalCount int
+	items      []Item
+	files      []FileRecord
 }
 
 // NewRing creates an in-memory Ring holding at most max items.
@@ -182,7 +185,46 @@ func (r *Ring) loadFromDisk() {
 		return
 	}
 	defer f.Close()
-	br := bufio.NewReaderSize(f, 64*1024)
+	br := bufio.NewReaderSize(f, 32*1024)
+	// 流式读取全量条数，但内存仅保留最新 HotCacheItems 条热缓存，防止长年使用导致常驻内存膨胀。
+	ringBuf := make([]Item, HotCacheItems)
+	count := 0
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			line = bytes.TrimSpace(line)
+			if len(line) > 0 {
+				var it Item
+				if jErr := json.Unmarshal(line, &it); jErr == nil && it.ID != "" {
+					ringBuf[count%HotCacheItems] = it
+					count++
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			break
+		}
+	}
+	r.totalCount = count
+	keep := minInt(count, HotCacheItems)
+	loaded := make([]Item, keep)
+	for i := 0; i < keep; i++ {
+		idx := (count - 1 - i) % HotCacheItems
+		loaded[i] = ringBuf[idx]
+	}
+	r.items = loaded
+}
+
+func (r *Ring) readAllDiskNewestFirst() []Item {
+	f, err := os.Open(r.historyFilePath())
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 32*1024)
 	var loaded []Item
 	for {
 		line, err := br.ReadBytes('\n')
@@ -196,17 +238,13 @@ func (r *Ring) loadFromDisk() {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
 			break
 		}
 	}
-	// JSONL is oldest-first; reverse so newest is at index 0.
 	for i, j := 0, len(loaded)-1; i < j; i, j = i+1, j-1 {
 		loaded[i], loaded[j] = loaded[j], loaded[i]
 	}
-	r.items = loaded
+	return loaded
 }
 
 func (r *Ring) loadFilesFromDisk() {
@@ -289,15 +327,16 @@ func (r *Ring) Add(item Item) {
 		r.appendJSONL(r.historyFilePath(), stored)
 	}
 
-	next := make([]Item, 0, len(r.items)+1)
-	next = append(next, stored)
-	if len(r.items) > 0 {
-		next = append(next, r.items...)
+	limit := r.max
+	if r.unlimited {
+		r.totalCount++
+		limit = HotCacheItems
 	}
-	if !r.unlimited && len(next) > r.max {
-		next = next[:r.max]
+	if len(r.items) < limit {
+		r.items = append(r.items, Item{})
 	}
-	r.items = next
+	copy(r.items[1:], r.items[:len(r.items)-1])
+	r.items[0] = stored
 }
 
 // List returns a copy of items in newest-first order.
@@ -316,6 +355,9 @@ func (r *Ring) List() []Item {
 func (r *Ring) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	if r.unlimited {
+		return r.totalCount
+	}
 	return len(r.items)
 }
 
@@ -323,7 +365,6 @@ func (r *Ring) Count() int {
 // and optional itemType ("text" or "image"), returning a page and total matches.
 func (r *Ring) Search(query, itemType string, offset, limit int) ([]Item, int) {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	q := strings.ToLower(strings.TrimSpace(query))
 	t := strings.ToLower(strings.TrimSpace(itemType))
 	if offset < 0 {
@@ -335,9 +376,38 @@ func (r *Ring) Search(query, itemType string, offset, limit int) ([]Item, int) {
 	if limit > 200 {
 		limit = 200
 	}
-	matched := make([]Item, 0, minInt(limit, len(r.items)))
+	// 当持久化历史超过内存热缓存上限，且存在搜索词/类型过滤/翻页越界时，按需扫描磁盘全量历史。
+	needDiskScan := r.unlimited && r.dir != "" && r.totalCount > len(r.items) && (q != "" || (t != "" && t != "all") || offset+limit > len(r.items))
+	if !needDiskScan {
+		matched := make([]Item, 0, minInt(limit, len(r.items)))
+		total := 0
+		for _, it := range r.items {
+			if t != "" && t != "all" && it.Type != t {
+				continue
+			}
+			if q != "" {
+				if !strings.Contains(strings.ToLower(it.Text), q) &&
+					!strings.Contains(strings.ToLower(it.Origin), q) {
+					continue
+				}
+			}
+			if total >= offset && len(matched) < limit {
+				matched = append(matched, it)
+			}
+			total++
+		}
+		if r.unlimited && q == "" && (t == "" || t == "all") {
+			total = r.totalCount
+		}
+		r.mu.RUnlock()
+		return matched, total
+	}
+	r.mu.RUnlock()
+
+	all := r.readAllDiskNewestFirst()
+	matched := make([]Item, 0, minInt(limit, len(all)))
 	total := 0
-	for _, it := range r.items {
+	for _, it := range all {
 		if t != "" && t != "all" && it.Type != t {
 			continue
 		}
@@ -374,7 +444,18 @@ func (r *Ring) Get(id string) (Item, bool) {
 			break
 		}
 	}
+	needDisk := !ok && r.unlimited && r.dir != "" && r.totalCount > len(r.items)
 	r.mu.RUnlock()
+
+	if needDisk {
+		for _, it := range r.readAllDiskNewestFirst() {
+			if it.ID == id {
+				found = it
+				ok = true
+				break
+			}
+		}
+	}
 	if !ok {
 		return Item{}, false
 	}
@@ -391,6 +472,7 @@ func (r *Ring) Clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.items = nil
+	r.totalCount = 0
 	if r.unlimited && r.dir != "" {
 		_ = os.Remove(r.historyFilePath())
 		imgDir := filepath.Join(r.dir, "images")

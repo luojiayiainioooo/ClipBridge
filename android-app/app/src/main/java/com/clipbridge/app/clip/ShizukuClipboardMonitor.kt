@@ -15,6 +15,7 @@ import android.util.Log
 import com.clipbridge.app.net.FileUploader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -50,7 +51,8 @@ class ShizukuClipboardMonitor(
     private val clipboardManager =
         context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
     private val emitting = AtomicBoolean(false)
 
     private var localListener: ClipboardManager.OnPrimaryClipChangedListener? = null
@@ -60,6 +62,23 @@ class ShizukuClipboardMonitor(
     @Volatile private var rootProcess: Process? = null
     @Volatile var isRootActive: Boolean = false
         private set
+    private var shizukuBinderHooked = false
+
+    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
+        // 若用户后续启动了 Shizuku，立即无缝切回零额外进程的 Shizuku 通道并回收 RootClipDaemon 内存。
+        if (isShizukuBinderGranted() && shizukuListenerProxy == null) {
+            scope.launch {
+                try {
+                    registerShizukuListener()
+                    if (shizukuListenerProxy != null || clipListenerBinder != null) {
+                        stopRootDaemonOnly()
+                        onPrivilegeChanged()
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
 
     private val descriptor = "android.content.IOnPrimaryClipChangedListener"
 
@@ -82,6 +101,10 @@ class ShizukuClipboardMonitor(
     fun isShizukuAvailable(): Boolean = isRootActive || isShizukuBinderGranted()
 
     fun start() {
+        if (!shizukuBinderHooked) {
+            shizukuBinderHooked = true
+            runCatching { Shizuku.addBinderReceivedListener(shizukuBinderReceivedListener) }
+        }
         if (localListener == null) {
             val ll = ClipboardManager.OnPrimaryClipChangedListener { triggerChange() }
             localListener = ll
@@ -118,9 +141,10 @@ class ShizukuClipboardMonitor(
                 var proc: Process? = null
                 var becameReady = false
                 try {
+                    // 仅在无 Shizuku 时才启用 Root 守护，并限制 ART 堆上下限以压低常驻内存。
                     val pb = ProcessBuilder(
                         "su", "1000", "-c",
-                        "exec /system/bin/app_process64 /system/bin com.clipbridge.app.clip.RootClipDaemon"
+                        "exec /system/bin/app_process64 -Xms1m -Xmx8m /system/bin com.clipbridge.app.clip.RootClipDaemon"
                     )
                     pb.environment()["CLASSPATH"] = apkPath
                     pb.redirectErrorStream(false)
@@ -186,13 +210,21 @@ class ShizukuClipboardMonitor(
         }
     }
 
-    fun stop() {
+    private fun stopRootDaemonOnly() {
         rootJob?.cancel()
         rootJob = null
         runCatching { rootProcess?.outputStream?.close() }
         runCatching { rootProcess?.destroy() }
         rootProcess = null
         isRootActive = false
+    }
+
+    fun stop() {
+        stopRootDaemonOnly()
+        if (shizukuBinderHooked) {
+            shizukuBinderHooked = false
+            runCatching { Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener) }
+        }
         localListener?.let {
             try {
                 clipboardManager.removePrimaryClipChangedListener(it)
