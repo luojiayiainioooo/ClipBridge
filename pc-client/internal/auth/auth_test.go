@@ -61,7 +61,7 @@ func TestWSAuthHMACAndReplay(t *testing.T) {
 		t.Fatal("expected replay nonce to be rejected")
 	}
 	// Expired timestamp must fail
-	oldTS := now - 120
+	oldTS := now - 180
 	oldSig := SignRequest(sharedKey, devID, oldTS, "1122334455667788")
 	if err := mgr.VerifyWSAuth(sharedKey, devID, strconv.FormatInt(oldTS, 10), "1122334455667788", oldSig); err == nil {
 		t.Fatal("expected expired timestamp to be rejected")

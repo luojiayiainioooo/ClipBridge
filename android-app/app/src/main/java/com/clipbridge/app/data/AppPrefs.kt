@@ -4,19 +4,18 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -24,8 +23,9 @@ import javax.crypto.spec.SecretKeySpec
 
 class AppPrefs(context: Context) {
 
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     val deviceId: String
         get() {
@@ -33,7 +33,7 @@ class AppPrefs(context: Context) {
             synchronized(this) {
                 prefs.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotEmpty() }?.let { return it }
                 val generated = UUID.randomUUID().toString()
-                prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+                prefs.edit().putString(KEY_DEVICE_ID, generated).commit()
                 return generated
             }
         }
@@ -52,7 +52,7 @@ class AppPrefs(context: Context) {
                 cachedPlainKey = ""
                 return ""
             }
-            // 命中内存缓存直接返回，避免每次检查 isPaired 都触发 AndroidKeyStore 硬件解密与 Binder IPC。
+            // 命中内存缓存直接返回，避免反复加解密开销。
             if (raw == cachedRawKey && cachedPlainKey.isNotEmpty()) {
                 return cachedPlainKey
             }
@@ -60,27 +60,49 @@ class AppPrefs(context: Context) {
                 if (raw == cachedRawKey && cachedPlainKey.isNotEmpty()) {
                     return cachedPlainKey
                 }
-                if (!raw.startsWith(KS_PREFIX)) {
-                    val enc = KeystoreSecretBox.encrypt(raw)
-                    if (enc != raw) {
-                        prefs.edit().putString(KEY_SHARED_KEY, enc).apply()
-                        cachedRawKey = enc
-                    } else {
-                        cachedRawKey = raw
+                val plain = when {
+                    raw.startsWith(LOCAL_PREFIX) -> LocalSecretBox.decrypt(appContext, raw)
+                    raw.startsWith(KS_PREFIX) -> {
+                        // 兼容旧版 AndroidKeyStore 密文（只读解密，绝不覆写旧密钥），
+                        // 解密成功后自动无缝迁移至抗重启的 LocalSecretBox (ks2:)。
+                        val migrated = KeystoreSecretBox.decryptReadOnly(raw)
+                        if (migrated.isNotEmpty()) {
+                            val reEnc = LocalSecretBox.encrypt(appContext, migrated)
+                            if (reEnc.startsWith(LOCAL_PREFIX)) {
+                                prefs.edit().putString(KEY_SHARED_KEY, reEnc).commit()
+                                cachedRawKey = reEnc
+                                cachedPlainKey = migrated
+                                return migrated
+                            }
+                        } else {
+                            Log.w(TAG, "Legacy ks1 keystore decrypt failed after reboot/update")
+                        }
+                        migrated
                     }
-                    cachedPlainKey = raw
-                    return raw
+                    else -> {
+                        val enc = LocalSecretBox.encrypt(appContext, raw)
+                        if (enc != raw) {
+                            prefs.edit().putString(KEY_SHARED_KEY, enc).commit()
+                            cachedRawKey = enc
+                        } else {
+                            cachedRawKey = raw
+                        }
+                        cachedPlainKey = raw
+                        return raw
+                    }
                 }
-                val dec = KeystoreSecretBox.decrypt(raw)
-                cachedRawKey = raw
-                cachedPlainKey = dec
-                return dec
+                if (plain.isNotEmpty()) {
+                    cachedRawKey = raw
+                    cachedPlainKey = plain
+                }
+                return plain
             }
         }
         set(value) {
             synchronized(keyCacheLock) {
-                val toStore = if (value.isEmpty()) "" else KeystoreSecretBox.encrypt(value)
-                prefs.edit().putString(KEY_SHARED_KEY, toStore).apply()
+                val toStore = if (value.isEmpty()) "" else LocalSecretBox.encrypt(appContext, value)
+                // 使用 commit() 同步落盘，避免刚配对后重启手机导致配对凭证丢失。
+                prefs.edit().putString(KEY_SHARED_KEY, toStore).commit()
                 cachedRawKey = toStore
                 cachedPlainKey = value
             }
@@ -89,13 +111,13 @@ class AppPrefs(context: Context) {
     var pcCertFp: String
         get() = prefs.getString(KEY_PC_CERT_FP, "") ?: ""
         set(value) {
-            prefs.edit().putString(KEY_PC_CERT_FP, value).apply()
+            prefs.edit().putString(KEY_PC_CERT_FP, value).commit()
         }
 
     var pcName: String
         get() = prefs.getString(KEY_PC_NAME, "") ?: ""
         set(value) {
-            prefs.edit().putString(KEY_PC_NAME, value).apply()
+            prefs.edit().putString(KEY_PC_NAME, value).commit()
         }
 
     var lastPcIp: String
@@ -135,15 +157,17 @@ class AppPrefs(context: Context) {
             .putString(KEY_PC_CERT_FP, "")
             .putString(KEY_PC_NAME, "")
             .putString(KEY_LAST_PC_IP, "")
-            .apply()
+            .commit()
     }
 
     companion object {
+        private const val TAG = "AppPrefs"
         private val keyCacheLock = Any()
         @Volatile private var cachedRawKey: String = ""
         @Volatile private var cachedPlainKey: String = ""
         private const val PREFS_NAME = "clipbridge_prefs"
         private const val KS_PREFIX = "ks1:"
+        private const val LOCAL_PREFIX = "ks2:"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_SHARED_KEY = "shared_key"
@@ -157,28 +181,58 @@ class AppPrefs(context: Context) {
     }
 }
 
-private object KeystoreSecretBox {
-    private const val ALIAS = "clipbridge_shared_key_aes"
-    private const val PREFIX = "ks1:"
+/**
+ * 抗重启/抗 Root TEE 波动的本地隔离加密盒 (ks2:)：
+ * 随机 256-bit 主密钥以私有 0600 权限独立保存在 noBackupFilesDir 中，与 SharedPreferences 分离，
+ * 避免解锁 Bootloader / KernelSU / HyperOS 重启后因 AndroidKeyStore KeyMint 状态异常导致配对凭据丢失。
+ */
+private object LocalSecretBox {
+    private const val PREFIX = "ks2:"
+    private const val KEY_FILE = ".cb_master_key_v2"
+    private val lock = Any()
+    @Volatile private var cachedKey: SecretKey? = null
 
-    private fun getOrCreateKey(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
-        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        kg.init(
-            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-        )
-        return kg.generateKey()
+    private fun getOrCreateKey(context: Context): SecretKey {
+        cachedKey?.let { return it }
+        synchronized(lock) {
+            cachedKey?.let { return it }
+            val keyFile = File(context.noBackupFilesDir, KEY_FILE)
+            val rawBytes = if (keyFile.exists() && keyFile.length() == 32L) {
+                keyFile.readBytes()
+            } else {
+                val generated = ByteArray(32)
+                SecureRandom().nextBytes(generated)
+                val tmp = File(context.noBackupFilesDir, "$KEY_FILE.tmp")
+                tmp.writeBytes(generated)
+                runCatching {
+                    tmp.setReadable(false, false)
+                    tmp.setReadable(true, true)
+                    tmp.setWritable(false, false)
+                    tmp.setWritable(true, true)
+                }
+                if (!tmp.renameTo(keyFile)) {
+                    keyFile.writeBytes(generated)
+                    tmp.delete()
+                }
+                runCatching {
+                    keyFile.setReadable(false, false)
+                    keyFile.setReadable(true, true)
+                    keyFile.setWritable(false, false)
+                    keyFile.setWritable(true, true)
+                }
+                generated
+            }
+            val key = SecretKeySpec(rawBytes, "AES")
+            cachedKey = key
+            return key
+        }
     }
 
-    fun encrypt(plain: String): String = runCatching {
+    fun encrypt(context: Context, plain: String): String = runCatching {
+        val iv = ByteArray(12)
+        SecureRandom().nextBytes(iv)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val iv = cipher.iv
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(context), GCMParameterSpec(128, iv))
         val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
         val combined = ByteArray(iv.size + ct.size)
         System.arraycopy(iv, 0, combined, 0, iv.size)
@@ -186,7 +240,7 @@ private object KeystoreSecretBox {
         PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
     }.getOrDefault(plain)
 
-    fun decrypt(stored: String): String {
+    fun decrypt(context: Context, stored: String): String {
         if (!stored.startsWith(PREFIX)) return stored
         return runCatching {
             val combined = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
@@ -194,7 +248,34 @@ private object KeystoreSecretBox {
             val iv = combined.copyOfRange(0, 12)
             val ct = combined.copyOfRange(12, combined.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(context), GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+}
+
+/**
+ * 仅用于向下兼容读取历史版本 (ks1:) 密文；只读查询现有密钥，严禁在解密路径重新生成密钥覆盖旧别名。
+ */
+private object KeystoreSecretBox {
+    private const val ALIAS = "clipbridge_shared_key_aes"
+    private const val PREFIX = "ks1:"
+
+    private fun getExistingKey(): SecretKey? {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        return ks.getKey(ALIAS, null) as? SecretKey
+    }
+
+    fun decryptReadOnly(stored: String): String {
+        if (!stored.startsWith(PREFIX)) return stored
+        return runCatching {
+            val key = getExistingKey() ?: return ""
+            val combined = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
+            if (combined.size <= 12) return ""
+            val iv = combined.copyOfRange(0, 12)
+            val ct = combined.copyOfRange(12, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
             String(cipher.doFinal(ct), Charsets.UTF_8)
         }.getOrDefault("")
     }

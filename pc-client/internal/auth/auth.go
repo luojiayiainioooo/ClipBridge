@@ -280,8 +280,8 @@ func SignRequest(sharedKey, deviceID string, ts int64, nonce string) string {
 }
 
 const (
-	wsTimestampWindow = 30 * time.Second
-	nonceTTLSeconds   = int64(60)
+	wsTimestampWindow = 120 * time.Second
+	nonceTTLSeconds   = int64(180)
 )
 
 // VerifyWSAuth verifies a WebSocket handshake signature, timestamp window and
