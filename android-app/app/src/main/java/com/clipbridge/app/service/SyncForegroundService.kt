@@ -393,9 +393,20 @@ class SyncForegroundService : Service() {
                     )
                 }
             },
-            onFileOffer = { transferId, fileName, _, sha256, origin ->
+            onFileOffer = { transferId, fileName, fileSize, sha256, origin ->
                 scope.launch {
-                    handleIncomingFileOffer(ip, port, certFp, deviceId, sharedKey, transferId, fileName, sha256, origin)
+                    handleIncomingFileOffer(
+                        ip = ip,
+                        port = port,
+                        certFp = certFp,
+                        deviceId = deviceId,
+                        sharedKey = sharedKey,
+                        transferId = transferId,
+                        fileName = fileName,
+                        expectedSize = fileSize,
+                        sha256 = sha256,
+                        origin = origin
+                    )
                 }
             },
             onClosed = {
@@ -500,7 +511,8 @@ class SyncForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(com.clipbridge.app.R.drawable.ic_stat_clipbridge)
+            .setColor(0xFF0A84FF.toInt())
             .setContentTitle("ClipBridge")
             .setContentText(text)
             .setContentIntent(openIntent)
@@ -527,31 +539,39 @@ class SyncForegroundService : Service() {
         sharedKey: String,
         transferId: String,
         fileName: String,
+        expectedSize: Long,
         sha256: String,
         origin: String
     ) {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                TRANSFER_CHANNEL_ID,
-                "ClipBridge 文件传输",
-                NotificationManager.IMPORTANCE_DEFAULT
-            )
-            nm.createNotificationChannel(ch)
-        }
+        TransferIslandNotifier.ensureChannel(this)
         val notifId = transferNotifCounter.incrementAndGet()
         val pcLabel = origin.ifEmpty { prefs.pcName.ifEmpty { "电脑" } }
-        nm.notify(
+        val openAppIntent = PendingIntent.getActivity(
+            this,
             notifId,
-            NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle("正在接收来自 $pcLabel 的文件")
-                .setContentText(fileName)
-                .setProgress(100, 0, true)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .build()
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
+        val tracker = TransferMetricsTracker(
+            direction = TransferDirection.DOWNLOAD,
+            peerLabel = pcLabel,
+            fileCount = 1,
+            initialTotalBytes = expectedSize
+        )
+        var firstNotif = true
+        tracker.update(
+            currentFileName = fileName,
+            fileIndex = 1,
+            transferredBytes = 0L,
+            knownTotalBytes = expectedSize,
+            force = true
+        )?.let { snap ->
+            TransferIslandNotifier.notifyProgress(this, notifId, snap, isFirstUpdate = true, contentIntent = openAppIntent)
+            firstNotif = false
+        }
+
+        var lastBytes = 0L
         val res = FileDownloader.downloadToDownloads(
             context = this,
             ip = ip,
@@ -563,19 +583,27 @@ class SyncForegroundService : Service() {
             rawFileName = fileName,
             expectedSha256 = sha256
         ) { done, total ->
-            val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
-            nm.notify(
-                notifId,
-                NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.stat_sys_download)
-                    .setContentTitle("正在接收来自 $pcLabel 的文件")
-                    .setContentText("$fileName · $pct%")
-                    .setProgress(100, pct, total <= 0)
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .build()
+            lastBytes = done
+            val effectiveTotal = if (total > 0L) total else expectedSize
+            val snap = tracker.update(
+                currentFileName = fileName,
+                fileIndex = 1,
+                transferredBytes = done,
+                knownTotalBytes = effectiveTotal,
+                force = effectiveTotal > 0L && done >= effectiveTotal
             )
+            if (snap != null) {
+                TransferIslandNotifier.notifyProgress(
+                    context = this,
+                    notifId = notifId,
+                    snapshot = snap,
+                    isFirstUpdate = firstNotif,
+                    contentIntent = openAppIntent
+                )
+                firstNotif = false
+            }
         }
+
         val openIntent = if (res.ok && res.savedUri != null) {
             val view = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(res.savedUri, "*/*")
@@ -585,63 +613,108 @@ class SyncForegroundService : Service() {
                 this, notifId, view,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-        } else null
-        nm.notify(
-            notifId,
-            NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
-                .setSmallIcon(if (res.ok) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_notify_error)
-                .setContentTitle(if (res.ok) "已接收文件 · Downloads/ClipBridge" else "接收文件失败")
-                .setContentText(if (res.ok) res.fileName else "${res.fileName} (${res.error})")
-                .apply { if (openIntent != null) setContentIntent(openIntent) }
-                .setAutoCancel(true)
-                .build()
+        } else openAppIntent
+
+        val finalBytes = if (lastBytes > 0L) lastBytes else expectedSize.coerceAtLeast(0L)
+        val doneSummary = if (res.ok) {
+            val avgSpeed = TransferFormatting.formatSpeed(tracker.averageSpeedBytesPerSec(finalBytes))
+            val dur = TransferFormatting.formatDuration(tracker.elapsedMs())
+            val sizePart = if (finalBytes > 0L) "${TransferFormatting.formatBytes(finalBytes)} · " else ""
+            "${res.fileName} · ${sizePart}均速 $avgSpeed · $dur"
+        } else {
+            "${res.fileName} (${res.error})"
+        }
+        TransferIslandNotifier.notifyFinished(
+            context = this,
+            notifId = notifId,
+            direction = TransferDirection.DOWNLOAD,
+            ok = res.ok,
+            title = if (res.ok) "已接收文件 · Downloads/ClipBridge" else "接收文件失败",
+            summaryText = doneSummary,
+            contentIntent = openIntent
         )
     }
 
     private suspend fun processUploadBatch(batch: List<PendingUpload>) {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                TRANSFER_CHANNEL_ID,
-                "ClipBridge 文件传输",
-                NotificationManager.IMPORTANCE_DEFAULT
-            )
-            nm.createNotificationChannel(ch)
-        }
+        if (batch.isEmpty()) return
+        TransferIslandNotifier.ensureChannel(this)
         val notifId = transferNotifCounter.incrementAndGet()
         val pcLabel = prefs.pcName.ifEmpty { "电脑" }
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            notifId,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val allKnownSizes = batch.all { it.totalSize > 0L }
+        val batchTotalBytes = if (allKnownSizes) batch.sumOf { it.totalSize } else -1L
+        val tracker = TransferMetricsTracker(
+            direction = TransferDirection.UPLOAD,
+            peerLabel = pcLabel,
+            fileCount = batch.size,
+            initialTotalBytes = batchTotalBytes
+        )
+        var firstNotif = true
+        tracker.update(
+            currentFileName = batch[0].fileName,
+            fileIndex = 1,
+            transferredBytes = 0L,
+            knownTotalBytes = batchTotalBytes,
+            force = true
+        )?.let { snap ->
+            TransferIslandNotifier.notifyProgress(this, notifId, snap, isFirstUpdate = true, contentIntent = openAppIntent)
+            firstNotif = false
+        }
 
         var okCount = 0
         var lastSavedName = ""
         var lastError = ""
+        var completedBytes = 0L
 
         for ((idx, item) in batch.withIndex()) {
-            val stepLabel = if (batch.size > 1) "(${idx + 1}/${batch.size}) " else ""
+            var itemSentPeak = 0L
             val res = FileUploader.uploadPending(this, prefs, item) { sent, total ->
-                val pct = if (total > 0) ((sent * 100) / total).toInt().coerceIn(0, 100) else 0
-                val n = NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.stat_sys_upload)
-                    .setContentTitle("发送到 $pcLabel $stepLabel")
-                    .setContentText(if (total > 0) "已传输 $pct%" else "正在传输…")
-                    .setProgress(100, pct, total <= 0)
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .build()
-                runCatching { nm.notify(notifId, n) }
+                if (sent > itemSentPeak) itemSentPeak = sent
+                val aggTransferred = if (allKnownSizes) completedBytes + sent else sent
+                val aggTotal = if (allKnownSizes) batchTotalBytes else total
+                val snap = tracker.update(
+                    currentFileName = item.fileName,
+                    fileIndex = idx + 1,
+                    transferredBytes = aggTransferred,
+                    knownTotalBytes = aggTotal,
+                    force = aggTotal > 0L && aggTransferred >= aggTotal
+                )
+                if (snap != null) {
+                    TransferIslandNotifier.notifyProgress(
+                        context = this,
+                        notifId = notifId,
+                        snapshot = snap,
+                        isFirstUpdate = firstNotif,
+                        contentIntent = openAppIntent
+                    )
+                    firstNotif = false
+                }
             }
             res.onSuccess {
                 okCount++
                 lastSavedName = it.savedName
+                completedBytes += if (it.size > 0L) it.size else itemSentPeak.coerceAtLeast(item.totalSize.coerceAtLeast(0L))
             }.onFailure {
                 lastError = it.message ?: "传输失败"
+                completedBytes += itemSentPeak
             }
         }
 
         val doneTitle: String
         val doneText: String
         if (okCount == batch.size) {
+            val avgSpeed = TransferFormatting.formatSpeed(tracker.averageSpeedBytesPerSec(completedBytes))
+            val dur = TransferFormatting.formatDuration(tracker.elapsedMs())
+            val sizePart = if (completedBytes > 0L) "${TransferFormatting.formatBytes(completedBytes)} · " else ""
             doneTitle = "已发送到 $pcLabel 下载目录"
-            doneText = if (okCount == 1) lastSavedName else "共 $okCount 个文件传输完成"
+            val label = if (okCount == 1) lastSavedName else "共 $okCount 个文件"
+            doneText = "$label · ${sizePart}均速 $avgSpeed · $dur"
         } else if (okCount > 0) {
             doneTitle = "部分文件发送成功 ($okCount/${batch.size})"
             doneText = lastError
@@ -650,13 +723,15 @@ class SyncForegroundService : Service() {
             doneText = lastError
         }
 
-        val finalNotif = NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
-            .setSmallIcon(if (okCount > 0) android.R.drawable.stat_sys_upload_done else android.R.drawable.stat_notify_error)
-            .setContentTitle(doneTitle)
-            .setContentText(doneText)
-            .setAutoCancel(true)
-            .build()
-        runCatching { nm.notify(notifId, finalNotif) }
+        TransferIslandNotifier.notifyFinished(
+            context = this,
+            notifId = notifId,
+            direction = TransferDirection.UPLOAD,
+            ok = okCount > 0,
+            title = doneTitle,
+            summaryText = doneText,
+            contentIntent = openAppIntent
+        )
 
         withContext(Dispatchers.Main) {
             Toast.makeText(applicationContext, "$doneTitle · $doneText", Toast.LENGTH_SHORT).show()

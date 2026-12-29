@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"math"
 	"runtime"
 	"sync"
 	"syscall"
@@ -195,22 +196,153 @@ func New(cb Callbacks) *Tray {
 	}
 }
 
-func createDotIcon(r, g, b byte) windows.Handle {
-	const sz = 16
+// createBrandTrayIcon 绘制 32x32 蓝青紫液态玻璃双桥托盘图标 + 右下角连接状态圆点。
+func createBrandTrayIcon(dotR, dotG, dotB byte) windows.Handle {
+	const sz = 32
 	colorBits := make([]byte, sz*sz*4)
 	maskBits := make([]byte, sz*sz/8)
+
+	clamp01 := func(v float64) float64 {
+		if v < 0 {
+			return 0
+		}
+		if v > 1 {
+			return 1
+		}
+		return v
+	}
+	lerp := func(a, b, t float64) float64 { return a + (b-a)*t }
+	segDist := func(px, py, ax, ay, bx, by float64) float64 {
+		vx, vy := bx-ax, by-ay
+		wx, wy := px-ax, py-ay
+		l2 := vx*vx + vy*vy
+		if l2 <= 1e-6 {
+			return math.Hypot(px-ax, py-ay)
+		}
+		t := clamp01((wx*vx + wy*vy) / l2)
+		return math.Hypot(px-(ax+t*vx), py-(ay+t*vy))
+	}
+	quadDist := func(px, py, x0, y0, cx, cy, x1, y1 float64) float64 {
+		best := 999.0
+		lx, ly := x0, y0
+		for i := 1; i <= 16; i++ {
+			t := float64(i) / 16.0
+			u := 1.0 - t
+			nx := u*u*x0 + 2*u*t*cx + t*t*x1
+			ny := u*u*y0 + 2*u*t*cy + t*t*y1
+			if d := segDist(px, py, lx, ly, nx, ny); d < best {
+				best = d
+			}
+			lx, ly = nx, ny
+		}
+		return best
+	}
+
+	const margin = 1.8
+	const rx = 7.6
+	const x0, y0, x1, y1 = margin, margin, sz - margin, sz - margin
+	const halfW = (x1 - x0) * 0.5
+	const cx0, cy0 = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+
 	for y := 0; y < sz; y++ {
 		for x := 0; x < sz; x++ {
-			dx := float64(x) - 7.5
-			dy := float64(y) - 7.5
+			px := float64(x) + 0.5
+			py := float64(y) + 0.5
 			idx := (y*sz + x) * 4
-			if dx*dx+dy*dy <= 36.0 {
-				colorBits[idx] = b
-				colorBits[idx+1] = g
-				colorBits[idx+2] = r
-				colorBits[idx+3] = 255
+
+			// 圆角方标 SDF
+			qx := math.Abs(px-cx0) - (halfW - rx)
+			qy := math.Abs(py-cy0) - (halfW - rx)
+			d := math.Hypot(math.Max(qx, 0), math.Max(qy, 0)) + math.Min(math.Max(qx, qy), 0) - rx
+
+			var rf, gf, bf, af float64
+			if d < 1.0 {
+				af = clamp01(0.5 - d)
+				t := clamp01(((px - x0) + (py - y0)) / (2.0 * (x1 - x0)))
+				if t < 0.52 {
+					u := t / 0.52
+					rf = lerp(14, 10, u)
+					gf = lerp(165, 132, u)
+					bf = lerp(233, 255, u)
+				} else {
+					u := (t - 0.52) / 0.48
+					rf = lerp(10, 94, u)
+					gf = lerp(132, 92, u)
+					bf = lerp(255, 230, u)
+				}
+				nx := (px - x0) / (x1 - x0)
+				ny := (py - y0) / (y1 - y0)
+				// 顶部液态玻璃高光
+				if ny >= 0.04 && ny <= 0.52 && nx >= 0.07 && nx <= 0.93 {
+					gloss := math.Pow(clamp01((0.52-ny)/0.48), 1.3) * 0.42
+					rf = lerp(rf, 255, gloss)
+					gf = lerp(gf, 255, gloss)
+					bf = lerp(bf, 255, gloss)
+				}
+				// 折射白边
+				if d >= -1.35 && d <= 0.4 {
+					rim := clamp01(1.0 - math.Abs(d+0.55)/0.9)
+					ra := rim * 0.52
+					rf = lerp(rf, 255, ra)
+					gf = lerp(gf, 255, ra)
+					bf = lerp(bf, 255, ra)
+				}
+				// 居中双桥互传符号（与 App Logo 同几何）
+				gd := quadDist(px, py, 8.0, 14.0, 16.0, 7.6, 23.6, 13.4)
+				if d2 := segDist(px, py, 20.4, 10.7, 24.0, 13.4); d2 < gd {
+					gd = d2
+				}
+				if d2 := segDist(px, py, 24.0, 13.4, 20.4, 15.8); d2 < gd {
+					gd = d2
+				}
+				if d2 := quadDist(px, py, 24.0, 18.4, 16.0, 24.8, 8.4, 19.0); d2 < gd {
+					gd = d2
+				}
+				if d2 := segDist(px, py, 11.6, 16.8, 8.0, 19.0); d2 < gd {
+					gd = d2
+				}
+				if d2 := segDist(px, py, 8.0, 19.0, 11.6, 21.6); d2 < gd {
+					gd = d2
+				}
+				if d2 := math.Hypot(px-16.0, py-16.2) - 0.5; d2 < gd {
+					gd = d2
+				}
+				gCov := clamp01(1.45 - gd)
+				if gCov > 0 {
+					rf = lerp(rf, 255, gCov)
+					gf = lerp(gf, 255, gCov)
+					bf = lerp(bf, 255, gCov)
+				}
+			}
+
+			// 右下角状态光点（带细边框清晰辨识在线/暂停/离线）
+			dd := math.Hypot(px-25.2, py-25.2)
+			if dd <= 5.8 {
+				ringCov := clamp01(5.8 - dd)
+				dotCov := clamp01(4.2 - dd)
+				if ringCov > 0 {
+					rf = lerp(rf, 14, ringCov*0.85)
+					gf = lerp(gf, 20, ringCov*0.85)
+					bf = lerp(bf, 36, ringCov*0.85)
+					if ringCov > af {
+						af = ringCov
+					}
+				}
+				if dotCov > 0 {
+					rf = lerp(rf, float64(dotR), dotCov)
+					gf = lerp(gf, float64(dotG), dotCov)
+					bf = lerp(bf, float64(dotB), dotCov)
+					af = 1.0
+				}
+			}
+
+			if af > 0.02 {
+				colorBits[idx] = byte(math.Round(bf * af))
+				colorBits[idx+1] = byte(math.Round(gf * af))
+				colorBits[idx+2] = byte(math.Round(rf * af))
+				colorBits[idx+3] = byte(math.Round(af * 255))
 			} else {
-				maskBits[y*2+(x/8)] |= 1 << (7 - (x % 8))
+				maskBits[y*(sz/8)+(x/8)] |= 1 << (7 - (x % 8))
 			}
 		}
 	}
@@ -426,9 +558,9 @@ func (t *Tray) Run(ctx context.Context) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	t.icons[StatusDisconnected] = createDotIcon(148, 163, 184)
-	t.icons[StatusConnected] = createDotIcon(16, 185, 129)
-	t.icons[StatusPaused] = createDotIcon(245, 158, 11)
+	t.icons[StatusDisconnected] = createBrandTrayIcon(148, 163, 184)
+	t.icons[StatusConnected] = createBrandTrayIcon(48, 209, 88)
+	t.icons[StatusPaused] = createBrandTrayIcon(245, 158, 11)
 	defer func() {
 		for _, ic := range t.icons {
 			if ic != 0 {

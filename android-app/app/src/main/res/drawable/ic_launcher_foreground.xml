@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 液态玻璃内嵌半透折射光圈（安全区内优雅呈现玻璃通透层次） -->
+    <path
+        android:pathData="M36,24 L72,24 C78.6,24 84,29.4 84,36 L84,72 C84,78.6 78.6,84 72,84 L36,84 C29.4,84 24,78.6 24,72 L24,36 C24,29.4 29.4,24 36,24 Z"
+        android:strokeWidth="1.4">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="54"
+                android:startY="24"
+                android:endX="54"
+                android:endY="84"
+                android:type="linear">
+                <item android:color="#30FFFFFF" android:offset="0.0" />
+                <item android:color="#08FFFFFF" android:offset="0.52" />
+                <item android:color="#1CFFFFFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="24"
+                android:startY="24"
+                android:endX="84"
+                android:endY="84"
+                android:type="linear">
+                <item android:color="#AAFFFFFF" android:offset="0.0" />
+                <item android:color="#2EFFFFFF" android:offset="0.55" />
+                <item android:color="#66FFFFFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 双桥互传几何投影（极淡暗影提升白线立体悬浮感） -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M37.5,51.2 Q54,37.4 69.8,49.9 M63.2,44.6 L70.5,49.9 L63.2,54.5 M70.5,60.5 Q54,73.7 38.2,61.8 M44.8,57.2 L37.5,61.8 L44.8,67.1"
+        android:strokeColor="#2E082F49"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.2" />
+
+    <!-- ClipBridge 双桥互传纯白矢量主标（与 BrandLogoView 同比例） -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M37.5,50.0 Q54,36.2 69.8,48.7 M63.2,43.4 L70.5,48.7 L63.2,53.3 M70.5,59.3 Q54,72.5 38.2,60.6 M44.8,56.0 L37.5,60.6 L44.8,65.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.8" />
+
+    <!-- 中心微光连接节点 -->
+    <path
+        android:fillColor="#F0FFFFFF"
+        android:pathData="M54,51.5 A3.2,3.2 0 1,1 53.99,51.5 Z" />
+</vector>

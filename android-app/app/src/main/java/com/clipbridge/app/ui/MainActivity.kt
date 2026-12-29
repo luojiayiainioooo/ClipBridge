@@ -11,8 +11,18 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -54,6 +64,7 @@ import com.clipbridge.app.net.SyncWebSocketClient
 import com.clipbridge.app.net.pairWithPC
 import com.clipbridge.app.service.ServiceStatus
 import com.clipbridge.app.service.SyncForegroundService
+import com.clipbridge.app.service.TransferIslandNotifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -88,6 +99,8 @@ class MainActivity : Activity() {
     private var COLOR_TEXT_PRIMARY = Color.parseColor("#111114")
     private var COLOR_TEXT_SECONDARY = Color.argb(155, 28, 28, 34)
     private var COLOR_BLUE = Color.parseColor("#007AFF")
+    private var COLOR_CYAN = Color.parseColor("#0EA5E9")
+    private var COLOR_INDIGO = Color.parseColor("#5856D6")
     private var COLOR_GREEN = Color.parseColor("#28B84D")
     private var COLOR_ORANGE = Color.parseColor("#F59E0B")
     private var COLOR_RED = Color.parseColor("#FF3B30")
@@ -115,6 +128,8 @@ class MainActivity : Activity() {
             COLOR_TEXT_PRIMARY = Color.parseColor("#F5F5F7")
             COLOR_TEXT_SECONDARY = Color.argb(165, 235, 235, 245)
             COLOR_BLUE = Color.parseColor("#0A84FF")
+            COLOR_CYAN = Color.parseColor("#38BDF8")
+            COLOR_INDIGO = Color.parseColor("#7D7AFF")
             COLOR_GREEN = Color.parseColor("#30D158")
             COLOR_ORANGE = Color.parseColor("#FF9F0A")
             COLOR_RED = Color.parseColor("#FF453A")
@@ -127,7 +142,9 @@ class MainActivity : Activity() {
             COLOR_TEXT_PRIMARY = Color.parseColor("#111114")
             COLOR_TEXT_SECONDARY = Color.argb(155, 28, 28, 34)
             COLOR_BLUE = Color.parseColor("#007AFF")
-            COLOR_GREEN = Color.parseColor("#28B84D")
+            COLOR_CYAN = Color.parseColor("#0284C7")
+            COLOR_INDIGO = Color.parseColor("#5856D6")
+            COLOR_GREEN = Color.parseColor("#1FAF4B")
             COLOR_ORANGE = Color.parseColor("#F59E0B")
             COLOR_RED = Color.parseColor("#FF3B30")
         }
@@ -155,12 +172,15 @@ class MainActivity : Activity() {
     private lateinit var prefs: AppPrefs
     private lateinit var writer: ClipboardWriter
 
+    private lateinit var statusCardView: LinearLayout
     private lateinit var dotView: View
     private lateinit var statusTitle: TextView
+    private lateinit var statusBadge: TextView
     private lateinit var statusSub: TextView
     private lateinit var btnSettingsToggle: TextView
     private lateinit var btnPause: TextView
     private lateinit var btnPrivGrant: TextView
+    private var btnLiveIslandGrant: TextView? = null
     private lateinit var settingsDrawer: LinearLayout
     private lateinit var etIp: EditText
     private lateinit var etPort: EditText
@@ -230,6 +250,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         keepAliveForExternalFlow = false
+        refreshLiveIslandUi()
     }
 
     override fun onStop() {
@@ -289,20 +310,37 @@ class MainActivity : Activity() {
         }
         scroll.addView(root)
 
-        // Top Navigation Bar (Apple Large Title + subtle right action)
+        // Top Navigation Bar (ClipBridge 专属矢量玻璃标识 + 大标题 + 右侧操作)
         val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(4), dp(4), dp(14))
+            setPadding(dp(2), dp(4), dp(2), dp(16))
         }
-        navRow.addView(TextView(this).apply {
+        navRow.addView(
+            BrandLogoView(this, isDarkMode),
+            LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(11) }
+        )
+        val brandCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        brandCol.addView(TextView(this).apply {
             text = "ClipBridge"
-            textSize = 28f
-            letterSpacing = -0.02f
+            textSize = 24f
+            letterSpacing = -0.025f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COLOR_TEXT_PRIMARY)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            includeFontPadding = false
         })
+        brandCol.addView(TextView(this).apply {
+            text = "LAN SYNC · E2EE"
+            textSize = 10.5f
+            letterSpacing = 0.08f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COLOR_CYAN)
+            setPadding(0, dp(2), 0, 0)
+        })
+        navRow.addView(brandCol)
         val btnThemeToggle = TextView(this).apply {
             text = if (isDarkMode) "日间" else "夜间"
             textSize = 13f
@@ -342,35 +380,46 @@ class MainActivity : Activity() {
         navRow.addView(btnSettingsToggle)
         root.addView(navRow)
 
-        // Status Grouped Surface
-        val statusCard = makeGroupedSurface()
+        // Status Grouped Surface (支持动态语义色边缘微光与状态胶囊)
+        statusCardView = makeGroupedSurface()
+        val statusCard = statusCardView
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         dotView = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply { marginEnd = dp(10) }
-            background = circleDrawable(COLOR_TEXT_SECONDARY)
+            layoutParams = LinearLayout.LayoutParams(dp(11), dp(11)).apply { marginEnd = dp(10) }
+            background = statusDotDrawable(COLOR_TEXT_SECONDARY)
         }
         statusTitle = TextView(this).apply {
             text = if (prefs.isPaired) "等待连入 WiFi" else "尚未配对电脑"
             textSize = 17f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(COLOR_TEXT_PRIMARY)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        statusBadge = TextView(this).apply {
+            text = if (prefs.isPaired) "待连接" else "未配对"
+            textSize = 11f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(COLOR_BLUE)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            background = makeTintedChipDrawable(COLOR_BLUE)
         }
         topRow.addView(dotView)
         topRow.addView(statusTitle)
+        topRow.addView(statusBadge)
         statusCard.addView(topRow)
 
         statusSub = TextView(this).apply {
             text = if (prefs.isPaired) "${prefs.pcName} · ${prefs.lastPcIp}:${prefs.lastPcPort}" else "轻点右上角设置完成局域网配对"
             textSize = 12f
             setTextColor(COLOR_TEXT_SECONDARY)
-            setPadding(dp(19), dp(4), 0, dp(14))
+            setPadding(dp(21), dp(4), 0, dp(14))
         }
         statusCard.addView(statusSub)
 
-        // Compact iOS Pill Action Bar
+        // Compact iOS Pill Action Bar（主操作双色锚点：发剪贴板=蓝紫液态渐变，发文件=翡翠青玻璃着色）
         val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnPause = makePillButton("暂停", filled = false) {
             startSyncService(SyncForegroundService.ACTION_TOGGLE_PAUSE)
@@ -381,7 +430,7 @@ class MainActivity : Activity() {
         val btnSend = makePillButton("发剪贴板", filled = true) {
             startSyncService(SyncForegroundService.ACTION_MANUAL_SEND)
         }
-        val btnSendFile = makePillButton("发文件", filled = false) {
+        val btnSendFile = makeTintedPillButton("发文件", COLOR_GREEN) {
             pickFilesToSend()
         }
         actionRow.addView(btnPause, weightedParams())
@@ -453,6 +502,22 @@ class MainActivity : Activity() {
         keepRow.addView(makePillButton("电池无限制", filled = false) { openBatteryUnrestricted() }, weightedParams())
         keepRow.addView(makePillButton("允许自启动", filled = false) { openXiaomiAutoStart() }, weightedParams(dp(8)))
         keepCard.addView(keepRow)
+        btnLiveIslandGrant = makePillButton("开启实况灵动岛进度", filled = false) {
+            keepAliveForExternalFlow = true
+            TransferIslandNotifier.openLiveUpdateSettings(this)
+        }.apply {
+            visibility = if (Build.VERSION.SDK_INT >= 36 && !TransferIslandNotifier.canPostLiveUpdates(this@MainActivity)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        }
+        keepCard.addView(
+            btnLiveIslandGrant,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        )
         settingsDrawer.addView(keepCard, groupParams())
 
         // About & Update Group
@@ -554,15 +619,28 @@ class MainActivity : Activity() {
     }
 
     private fun updateStatusUi(st: ServiceStatus) {
-        val dotColor = when {
-            !prefs.isPaired -> COLOR_TEXT_SECONDARY
+        val accentColor = when {
+            !prefs.isPaired -> COLOR_BLUE
             st.authRejected -> COLOR_RED
             st.sleeping || !st.wifiAvailable -> COLOR_ORANGE
             st.paused -> COLOR_ORANGE
             st.state == SyncWebSocketClient.State.CONNECTED -> COLOR_GREEN
+            st.state == SyncWebSocketClient.State.CONNECTING -> COLOR_CYAN
             else -> COLOR_TEXT_SECONDARY
         }
-        dotView.background = circleDrawable(dotColor)
+        dotView.background = statusDotDrawable(accentColor)
+        statusCardView.background = makeStatusSurfaceDrawable(accentColor, st.state == SyncWebSocketClient.State.CONNECTED)
+        statusBadge.text = when {
+            !prefs.isPaired -> "待配对"
+            st.authRejected -> "需重配"
+            st.sleeping || !st.wifiAvailable -> "省电休眠"
+            st.paused -> "已暂停"
+            st.state == SyncWebSocketClient.State.CONNECTED -> "实时在线"
+            st.state == SyncWebSocketClient.State.CONNECTING -> "连接中"
+            else -> "等待电脑"
+        }
+        statusBadge.setTextColor(accentColor)
+        statusBadge.background = makeTintedChipDrawable(accentColor)
         statusTitle.text = when {
             !prefs.isPaired -> "尚未配对电脑"
             st.sleeping || !st.wifiAvailable -> "已休眠 · 离家省电中"
@@ -797,13 +875,33 @@ class MainActivity : Activity() {
                     setTextColor(COLOR_TEXT_PRIMARY)
                 })
             }
-            row.addView(TextView(this).apply {
-                val pinPrefix = if (item.pinned) "已置顶 · " else ""
-                text = "$pinPrefix${fmt.format(Date(item.timestamp * 1000))} · ${item.origin.ifEmpty { "本机" }}"
+            val metaRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, 0)
+            }
+            if (item.pinned) {
+                metaRow.addView(
+                    makeMicroTag("置顶", COLOR_ORANGE),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = dp(6)
+                    }
+                )
+            }
+            val typeLabel = if (item.type == "image") "图片" else "文字"
+            val typeColor = if (item.type == "image") COLOR_INDIGO else COLOR_BLUE
+            metaRow.addView(
+                makeMicroTag(typeLabel, typeColor),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+            )
+            metaRow.addView(TextView(this).apply {
+                text = "${fmt.format(Date(item.timestamp * 1000))} · ${item.origin.ifEmpty { "本机" }}"
                 textSize = 12f
-                setTextColor(if (item.pinned) COLOR_BLUE else COLOR_TEXT_SECONDARY)
-                setPadding(0, dp(4), 0, 0)
+                setTextColor(COLOR_TEXT_SECONDARY)
             })
+            row.addView(metaRow)
             row.setOnLongClickListener {
                 val pinAction = if (item.pinned) "取消置顶" else "置顶此条"
                 AlertDialog.Builder(this)
@@ -957,6 +1055,15 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshLiveIslandUi() {
+        val btn = btnLiveIslandGrant ?: return
+        btn.visibility = if (Build.VERSION.SDK_INT >= 36 && !TransferIslandNotifier.canPostLiveUpdates(this)) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+    }
+
     private fun openAppDetails() {
         keepAliveForExternalFlow = true
         startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
@@ -1003,18 +1110,82 @@ class MainActivity : Activity() {
         background = makeGlassFieldDrawable(dp(12))
     }
 
-    private fun makeAmbientBackground(): GradientDrawable = GradientDrawable(
-        GradientDrawable.Orientation.TL_BR,
-        if (isDarkMode) intArrayOf(
-            Color.parseColor("#0B0F1A"),
-            Color.parseColor("#0A0C12"),
-            Color.parseColor("#11101C")
-        ) else intArrayOf(
-            Color.parseColor("#E6EEFC"),
-            Color.parseColor("#F2F4F9"),
-            Color.parseColor("#ECE8F8")
+    private fun makeTintedPillButton(
+        label: String,
+        tintColor: Int,
+        onClick: () -> Unit
+    ): TextView = TextView(this).apply {
+        text = label
+        textSize = 13f
+        gravity = Gravity.CENTER
+        setTypeface(Typeface.DEFAULT_BOLD)
+        setTextColor(tintColor)
+        setPadding(dp(10), dp(9), dp(10), dp(9))
+        background = makeTintedChipDrawable(tintColor, radiusPx = dp(999), fillAlpha = if (isDarkMode) 44 else 30, strokeAlpha = if (isDarkMode) 115 else 90)
+        applyPressFeedback(this)
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeMicroTag(label: String, tintColor: Int): TextView = TextView(this).apply {
+        text = label
+        textSize = 10.5f
+        setTypeface(Typeface.DEFAULT_BOLD)
+        setTextColor(tintColor)
+        setPadding(dp(6), dp(2), dp(6), dp(2))
+        background = makeTintedChipDrawable(tintColor, radiusPx = dp(6), fillAlpha = if (isDarkMode) 42 else 26, strokeAlpha = if (isDarkMode) 75 else 55)
+    }
+
+    private fun makeTintedChipDrawable(
+        tintColor: Int,
+        radiusPx: Int = dp(999),
+        fillAlpha: Int = if (isDarkMode) 40 else 26,
+        strokeAlpha: Int = if (isDarkMode) 96 else 72
+    ): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(Color.argb(fillAlpha, Color.red(tintColor), Color.green(tintColor), Color.blue(tintColor)))
+        setStroke(maxOf(1, dp(1)), Color.argb(strokeAlpha, Color.red(tintColor), Color.green(tintColor), Color.blue(tintColor)))
+        cornerRadius = radiusPx.toFloat()
+    }
+
+    private fun makeStatusSurfaceDrawable(accentColor: Int, highlight: Boolean): GradientDrawable {
+        val topTint = Color.argb(
+            if (highlight) (if (isDarkMode) 36 else 22) else (if (isDarkMode) 18 else 10),
+            Color.red(accentColor),
+            Color.green(accentColor),
+            Color.blue(accentColor)
         )
-    )
+        val blendedTop = compositeOver(topTint, COLOR_SURFACE)
+        return GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(blendedTop, COLOR_SURFACE)
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            val border = if (highlight) {
+                Color.argb(if (isDarkMode) 115 else 120, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+            } else {
+                COLOR_GLASS_BORDER
+            }
+            setStroke(maxOf(1, dp(1)), border)
+            cornerRadius = dp(16).toFloat()
+        }
+    }
+
+    private fun compositeOver(fg: Int, bg: Int): Int {
+        val a = Color.alpha(fg) / 255f
+        val inv = 1f - a
+        val r = (Color.red(fg) * a + Color.red(bg) * inv).toInt().coerceIn(0, 255)
+        val g = (Color.green(fg) * a + Color.green(bg) * inv).toInt().coerceIn(0, 255)
+        val b = (Color.blue(fg) * a + Color.blue(bg) * inv).toInt().coerceIn(0, 255)
+        return Color.argb(Color.alpha(bg), r, g, b)
+    }
+
+    private fun statusDotDrawable(color: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(color)
+        setStroke(dp(2), Color.argb(if (isDarkMode) 95 else 75, Color.red(color), Color.green(color), Color.blue(color)))
+    }
+
+    private fun makeAmbientBackground(): Drawable = AmbientBackdropDrawable(isDarkMode)
 
     private fun makeGlassDrawable(radiusPx: Int): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
@@ -1031,17 +1202,19 @@ class MainActivity : Activity() {
     }
 
     private fun makePrimaryGlassButton(): GradientDrawable = GradientDrawable(
-        GradientDrawable.Orientation.TOP_BOTTOM,
+        GradientDrawable.Orientation.TL_BR,
         if (isDarkMode) intArrayOf(
-            Color.parseColor("#1A8CFF"),
-            Color.parseColor("#0070E0")
+            Color.parseColor("#0A84FF"),
+            Color.parseColor("#3B82F6"),
+            Color.parseColor("#5E5CE6")
         ) else intArrayOf(
-            Color.parseColor("#1888FF"),
-            Color.parseColor("#0070EC")
+            Color.parseColor("#0A84FF"),
+            Color.parseColor("#2563EB"),
+            Color.parseColor("#5856D6")
         )
     ).apply {
         shape = GradientDrawable.RECTANGLE
-        setStroke(maxOf(1, dp(1)), Color.argb(110, 255, 255, 255))
+        setStroke(maxOf(1, dp(1)), Color.argb(125, 255, 255, 255))
         cornerRadius = dp(999).toFloat()
     }
 
@@ -1085,4 +1258,152 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+}
+
+/**
+ * 双主题液态玻璃氛围背景：在极简底色上叠两团克制的极光径向柔光（纯 Canvas 绘制，0 位图内存开销）。
+ */
+private class AmbientBackdropDrawable(private val darkMode: Boolean) : Drawable() {
+    private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val orbLeftPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val orbRightPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var lastW = 0
+    private var lastH = 0
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width()
+        val h = b.height()
+        if (w <= 0 || h <= 0) return
+        if (w != lastW || h != lastH) {
+            lastW = w
+            lastH = h
+            basePaint.shader = LinearGradient(
+                0f, 0f, w.toFloat(), h.toFloat(),
+                if (darkMode) intArrayOf(
+                    Color.parseColor("#070B14"),
+                    Color.parseColor("#0A0D16"),
+                    Color.parseColor("#0D1020")
+                ) else intArrayOf(
+                    Color.parseColor("#E6F0FF"),
+                    Color.parseColor("#F1F4FB"),
+                    Color.parseColor("#EDEAF9")
+                ),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            val r1 = w * 0.78f
+            orbLeftPaint.shader = RadialGradient(
+                w * 0.14f, w * 0.16f, r1,
+                if (darkMode) Color.argb(66, 10, 132, 255) else Color.argb(56, 56, 189, 248),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+            val r2 = w * 0.72f
+            orbRightPaint.shader = RadialGradient(
+                w * 0.90f, w * 0.42f, r2,
+                if (darkMode) Color.argb(46, 48, 209, 88) else Color.argb(44, 94, 92, 230),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(b, basePaint)
+        canvas.drawRect(b, orbLeftPaint)
+        canvas.drawRect(b, orbRightPaint)
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: ColorFilter?) {}
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.OPAQUE
+}
+
+/**
+ * ClipBridge 专属液态玻璃矢量品牌标：
+ * 蓝青紫极光圆角方标 + 顶部弧面高光 + 极简剪贴板卡扣与双向互传桥弧。
+ */
+private class BrandLogoView(
+    context: android.content.Context,
+    private val darkMode: Boolean
+) : View(context) {
+    private val rect = RectF()
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glossPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.1f * resources.displayMetrics.density
+    }
+    private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(235, 255, 255, 255)
+        style = Paint.Style.FILL
+    }
+    private val glyphPath = Path()
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w <= 0 || h <= 0) return
+        bgPaint.shader = LinearGradient(
+            0f, 0f, w.toFloat(), h.toFloat(),
+            intArrayOf(
+                Color.parseColor("#0EA5E9"),
+                Color.parseColor("#0A84FF"),
+                Color.parseColor("#5E5CE6")
+            ),
+            floatArrayOf(0f, 0.52f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        glossPaint.shader = LinearGradient(
+            0f, 0f, 0f, h * 0.55f,
+            Color.argb(if (darkMode) 95 else 120, 255, 255, 255),
+            Color.TRANSPARENT,
+            Shader.TileMode.CLAMP
+        )
+        rimPaint.color = Color.argb(if (darkMode) 110 else 170, 255, 255, 255)
+        glyphPaint.strokeWidth = w * 0.072f
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val r = w * 0.28f
+        val inset = rimPaint.strokeWidth * 0.5f
+
+        rect.set(inset, inset, w - inset, h - inset)
+        canvas.drawRoundRect(rect, r, r, bgPaint)
+
+        // 顶部液态弧面玻璃反光
+        rect.set(w * 0.08f, h * 0.06f, w * 0.92f, h * 0.52f)
+        canvas.drawRoundRect(rect, r * 0.7f, r * 0.7f, glossPaint)
+
+        // 外玻璃描边
+        rect.set(inset, inset, w - inset, h - inset)
+        canvas.drawRoundRect(rect, r, r, rimPaint)
+
+        // 居中“双桥互传”专属几何符号：上下交错双向箭头弧线 + 两端节点
+        glyphPath.reset()
+        // 上弧（向右传输）
+        glyphPath.moveTo(w * 0.25f, h * 0.44f)
+        glyphPath.quadTo(w * 0.50f, h * 0.23f, w * 0.74f, h * 0.42f)
+        glyphPath.moveTo(w * 0.64f, h * 0.34f)
+        glyphPath.lineTo(w * 0.75f, h * 0.42f)
+        glyphPath.lineTo(w * 0.64f, h * 0.49f)
+        // 下弧（向左回传）
+        glyphPath.moveTo(w * 0.75f, h * 0.58f)
+        glyphPath.quadTo(w * 0.50f, h * 0.78f, w * 0.26f, h * 0.60f)
+        glyphPath.moveTo(w * 0.36f, h * 0.53f)
+        glyphPath.lineTo(w * 0.25f, h * 0.60f)
+        glyphPath.lineTo(w * 0.36f, h * 0.68f)
+        canvas.drawPath(glyphPath, glyphPaint)
+
+        // 中心微光连接点
+        canvas.drawCircle(w * 0.50f, h * 0.51f, w * 0.048f, dotPaint)
+    }
 }

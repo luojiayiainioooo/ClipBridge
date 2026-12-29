@@ -30,3 +30,5 @@
 - **即时按下反馈**：按钮与列表项响应 `ACTION_DOWN` / `:active`（`scale(0.97)`，`100ms ease-out`），杜绝拖沓装饰动画。
 - **状态栏与安全区（用户纠正）**：Android 15+ 默认 Edge-to-Edge，主容器必须通过 `ViewCompat.setOnApplyWindowInsetsListener` 动态加上 `systemBars() or displayCutout()` 的顶部/底部安全内边距，且顶部「设置」等可点击项触控热区不小于 `44dp`，防止顶到状态栏点不到。
 - **桌面端液态玻璃（用户明确偏好）**：Windows 独立窗口采用 `DwmExtendFrameIntoClientArea(-1)` + `DWMWA_SYSTEMBACKDROP_TYPE = 3`（Windows 11 原生 GPU 实时 Acrylic 模糊）+ WebView2 全透明底板（`Alpha = 0`），拖动窗口时背后桌面与其他窗口 100% 实时模糊透传；表层卡片使用 Apple Liquid Glass 半透玻璃层、顶部折射亮边与鼠标实时高光追踪，且仅在独立子进程按需运行，关窗彻底释放内存。
+- **移动端品牌标识与克制色彩层次（用户明确偏好）**：避免全屏素白/素黑单调感，顶部配置 ClipBridge 专属蓝青紫极光矢量液态玻璃 Logo（`#0EA5E9 → #0A84FF → #5E5CE6` + 双桥互传几何符号）与 `LAN SYNC · E2EE` 青色副标；背景叠加双角极光柔光晕；状态卡片按实时连接语义呈现微光与状态徽章，主操作采用蓝紫渐变（发剪贴板）+ 翡翠青玻璃（发文件）双锚点，历史记录以晴空蓝/星云紫/琥珀金微胶囊区分文字、图片与置顶。
+- **全端图标与灵动岛液态玻璃统一（用户明确偏好）**：手机桌面自适应图标（`ic_launcher_background` / `ic_launcher_foreground` / `ic_launcher_monochrome`）、App 顶部 `BrandLogoView`、状态栏/快捷磁贴单色矢量标（`ic_stat_clipbridge`）以及灵动岛/超级岛徽章必须共享同一套蓝青紫液态玻璃双桥标识；文件传输灵动岛保持与软件主题一致的液态玻璃质感——半透极光玻璃光晕底图（保留系统实时高斯模糊，绝不用不透明实心色盖死）、主题三段极光渐变进度条（上传 `#0EA5E9 → #0A84FF → #5E5CE6`、接收 `#06B6D4 → #0A84FF → #30D158`）、琉璃高光圆角方标与流光进度游标。

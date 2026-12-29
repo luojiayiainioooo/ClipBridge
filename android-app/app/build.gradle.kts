@@ -20,8 +20,8 @@ android {
         applicationId = "com.clipbridge.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 10
-        versionName = "2.2.4"
+        versionCode = 11
+        versionName = "2.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

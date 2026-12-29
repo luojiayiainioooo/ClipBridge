@@ -463,7 +463,7 @@ func (p *Panel) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(indexHTML))
 }
 
-const indexHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipBridge</title><style>
+const indexHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipBridge</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230EA5E9'/%3E%3Cstop offset='.52' stop-color='%230A84FF'/%3E%3Cstop offset='1' stop-color='%235E5CE6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='17' fill='url(%23g)'/%3E%3Cpath d='M16 28Q32 15 47 27M41 22l7 5-7 4M48 37Q32 50 17 38M23 34l-7 4 7 5' fill='none' stroke='%23fff' stroke-width='4.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='32.5' r='3' fill='%23fff'/%3E%3C/svg%3E"><style>
 :root,html[data-theme="light"]{
   --bg:rgba(244,246,252,0.26);
   --glass:rgba(255,255,255,0.56);
@@ -506,6 +506,8 @@ body{margin:0;min-height:100vh;font-family:-apple-system,BlinkMacSystemFont,"SF 
 .wrap{max-width:680px;margin:0 auto;display:grid;gap:14px}
 .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-radius:16px;background:var(--glass);border:1px solid var(--glass-border);box-shadow:inset 0 1px 0 var(--glass-rim),var(--glass-shadow);backdrop-filter:blur(26px) saturate(190%);-webkit-backdrop-filter:blur(26px) saturate(190%)}
 .status-wrap{display:flex;align-items:center;gap:10px;min-width:0}
+.brand-mark{width:30px;height:30px;flex:none;border-radius:9px;box-shadow:0 4px 12px rgba(10,132,255,0.28),inset 0 1px 0 rgba(255,255,255,0.55);display:block}
+.st-head{display:flex;align-items:center;gap:7px;min-width:0}
 .dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--muted);transition:background-color 180ms ease}
 .dot.on{background:var(--ok);box-shadow:0 0 8px rgba(48,209,88,0.55)}.dot.paused{background:var(--warn)}
 .st-title{font-size:15px;font-weight:600;letter-spacing:-0.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -514,8 +516,10 @@ body{margin:0;min-height:100vh;font-family:-apple-system,BlinkMacSystemFont,"SF 
 button{border:1px solid var(--glass-border);background:var(--glass);color:var(--accent);padding:6px 12px;border-radius:999px;cursor:pointer;font-size:13px;font-weight:600;box-shadow:inset 0 1px 0 var(--glass-rim);backdrop-filter:blur(18px) saturate(170%);-webkit-backdrop-filter:blur(18px) saturate(170%);transition:transform 120ms var(--ease-out),background-color 140ms ease,color 140ms ease,opacity 120ms ease}
 button:hover{background:var(--glass-hover)}
 button:active{transform:scale(0.97);opacity:0.82}
-button.primary{background:linear-gradient(180deg,rgba(10,132,255,0.92),rgba(0,113,235,0.92));border-color:rgba(255,255,255,0.38);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,0.45),0 4px 14px rgba(0,122,255,0.28)}
+button.primary{background:linear-gradient(135deg,#0ea5e9 0%,#0a84ff 52%,#5e5ce6 100%);border-color:rgba(255,255,255,0.44);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,0.5),0 4px 14px rgba(10,132,255,0.32)}
 button.primary:hover{opacity:0.94}
+button.teal{background:linear-gradient(135deg,rgba(6,182,212,0.16),rgba(48,209,88,0.14));border-color:rgba(6,182,212,0.36);color:#0891b2}
+html[data-theme="dark"] button.teal{color:#5eead4;border-color:rgba(94,234,212,0.32)}
 button.ghost{border-color:transparent;background:transparent;box-shadow:none;backdrop-filter:none;color:var(--muted);padding:5px 9px;font-weight:500}
 button.ghost:hover{color:var(--text);background:var(--seg)}
 button.danger{color:var(--danger)}
@@ -583,15 +587,24 @@ input.search:focus{background:var(--glass-hover);box-shadow:inset 0 1px 0 var(--
 <div class="wrap">
   <div class="topbar">
     <div class="status-wrap">
-      <span id="dot" class="dot"></span>
+      <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <linearGradient id="cbG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0EA5E9"/><stop offset="0.52" stop-color="#0A84FF"/><stop offset="1" stop-color="#5E5CE6"/></linearGradient>
+          <linearGradient id="cbGl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.48"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+        </defs>
+        <rect x="1" y="1" width="62" height="62" rx="18" fill="url(#cbG)" stroke="rgba(255,255,255,0.46)" stroke-width="1.5"/>
+        <rect x="5" y="4" width="54" height="29" rx="12" fill="url(#cbGl)"/>
+        <path d="M16 28 Q32 14.5 47.2 26.8 M40.8 21.6 L48 26.8 L40.8 31.4 M48 37.2 Q32 50 16.8 38.4 M23.2 33.8 L16 38.4 L23.2 43.5" fill="none" stroke="#fff" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="32" cy="32.6" r="3" fill="rgba(255,255,255,0.94)"/>
+      </svg>
       <div style="min-width:0">
-        <div id="st" class="st-title">正在连接…</div>
+        <div class="st-head"><span id="dot" class="dot"></span><div id="st" class="st-title">正在连接…</div></div>
         <div id="net" class="st-sub"></div>
       </div>
     </div>
     <div class="actions">
       <button id="btnTheme" onclick="toggleTheme()" title="切换白天/黑夜模式">夜间</button>
-      <button onclick="document.getElementById('sendFileInput').click()">发文件</button>
+      <button class="teal" onclick="document.getElementById('sendFileInput').click()">发文件</button>
       <button id="btnPause" onclick="togglePause()">暂停</button>
       <button class="primary" onclick="togglePair()">配对</button>
     </div>

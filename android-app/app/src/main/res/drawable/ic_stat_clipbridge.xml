@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 状态栏 / 灵动岛胶囊 / 快捷磁贴专用纯白单色双桥矢量标 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M4.5,10.4 Q12,4.5 19.2,9.8 M16.3,7.4 L19.6,9.8 L16.3,12.0 M19.5,14.2 Q12,20.0 4.8,14.8 M7.7,12.6 L4.4,14.8 L7.7,17.0"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,10.8 A1.45,1.45 0 1,1 11.99,10.8 Z" />
+</vector>
